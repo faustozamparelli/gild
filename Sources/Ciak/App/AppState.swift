@@ -235,20 +235,26 @@ final class AppState {
     }
 
     private func finishClip() {
-        guard let id = recordingClipID else { return }
+        guard let id = recordingClipID, let project, let clip = project.clips.first(where: { $0.id == id }) else { return }
         recordingClipID = nil
         clipStartDate = nil
         finishingCount += 1
+        let url = store.clipURL(clip, in: project)
         engine.finishClip(at: CaptureEngine.hostNow) { [weak self] result in
-            self?.clipFinished(id: id, result: result)
+            self?.clipFinished(id: id, url: url, result: result)
         }
     }
 
-    private func clipFinished(id: UUID, result: Result<Double, Error>) {
+    private func clipFinished(id: UUID, url: URL, result: Result<Double, Error>) {
         finishingCount -= 1
         guard var project, let index = project.clips.firstIndex(where: { $0.id == id }) else {
-            // Discarded while it was being finished.
-            if let project { deleteOrphanFiles(in: project) }
+            // Discarded while it was being finished: delete its file (only
+            // that one; files of entries deleted in the editor stay for undo).
+            // A project closed meanwhile keeps it (recovery finishes it).
+            if let project, url.deletingLastPathComponent().path == store.clipsFolder(for: project.id).path,
+               !project.uses(url.lastPathComponent) {
+                try? FileManager.default.removeItem(at: url)
+            }
             return
         }
         switch result {
@@ -262,15 +268,6 @@ final class AppState {
         }
         self.project = project
         save()
-    }
-
-    /// Deletes clip files that have no entry in the project.
-    private func deleteOrphanFiles(in project: Project) {
-        let folder = store.clipsFolder(for: project.id)
-        let known = Set(project.clips.map(\.fileName))
-        for file in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !known.contains(file) {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(file))
-        }
     }
 
     private func handleEngineError(_ text: String) {
