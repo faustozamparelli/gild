@@ -45,17 +45,22 @@ final class Editor {
 
     // MARK: Changes from recording and edits
 
-    /// Keeps thumbnails and the preview in step with the project. During a
-    /// recording only thumbnails of finished clips are made (low priority);
-    /// the preview is rebuilt once recording pauses or stops.
+    /// Keeps thumbnails and the preview in step with the project. While a
+    /// clip is recording the preview is paused and no thumbnails are made
+    /// (recording stays as light as possible); both catch up once recording
+    /// pauses or stops.
     func projectChanged() {
         guard let project = state.project else {
             player.clear()
             thumbnails.removeAll()
             return
         }
-        for clip in project.clips { thumbnails.request(clip, url: state.store.clipURL(clip, in: project)) }
         if selectedClipID != nil, selectedClip == nil { selectedClipID = nil }
+        if state.phase == .recording {
+            player.pause()  // its sound would leak into the microphone
+            return
+        }
+        for clip in project.clips { thumbnails.request(clip, url: state.store.clipURL(clip, in: project)) }
         refreshPreview()
     }
 
@@ -95,8 +100,24 @@ final class Editor {
 
     func undo() {
         guard canEdit, let last = undoStack.popLast(), let project = state.project else { return }
+        // The snapshot's edits, but each file's recording state as it is now:
+        // a clip that was still finishing has completed since (or failed and
+        // lost its file), so take status and duration from the current
+        // entries of that file, and drop entries whose file is gone.
+        let current = Dictionary(project.clips.map { ($0.fileName, ($0.status, $0.duration)) }, uniquingKeysWith: { a, _ in a })
+        let folder = state.store.clipsFolder(for: project.id)
+        let restored: [Clip] = last.clips.compactMap { clip in
+            var clip = clip
+            if let (status, duration) = current[clip.fileName] {
+                clip.status = status
+                clip.duration = duration
+            } else if clip.status != .complete
+                        || !FileManager.default.fileExists(atPath: folder.appendingPathComponent(clip.fileName).path) {
+                return nil
+            }
+            return clip
+        }
         // Keep clips recorded after that edit.
-        let restored = last.clips
         let known = Set(restored.map(\.id))
         let newer = project.clips.filter { !known.contains($0.id) && $0.createdAt > last.date }
         canUndo = !undoStack.isEmpty
@@ -150,16 +171,20 @@ final class Editor {
         selectedClipID = second.id
     }
 
-    /// Removes the part of the clip under the playhead before (or after) it.
+    /// Removes the part of the selected clip before (or after) the playhead;
+    /// a playhead outside the clip counts as its nearest end. Does nothing if
+    /// less than a frame would remain (the clip would vanish) or go.
     func trimAtPlayhead(keepAfter: Bool) {
-        guard let (clip, offset) = clipAtPlayhead() else { return }
-        let at = clip.sourceTime(atEditedOffset: offset)
-        let start = startTime(of: clip.id) ?? 0
+        guard let clip = selectedClip, let start = startTime(of: clip.id) else { return }
+        let at = clip.sourceTime(atEditedOffset: min(max(player.time - start, 0), clip.editedDuration))
+        var trimmed = clip
+        if keepAfter { trimmed.trimIn = at } else { trimmed.trimOut = at }
+        let kept = keepAfter ? clip.playEnd - at : at - clip.trimIn
+        let removed = keepAfter ? at - clip.trimIn : clip.playEnd - at
+        guard removed >= Clip.minimumPiece, kept > Clip.minimumPiece, trimmed.editedDuration > 0 else { return }
         edit { clips in
-            guard let index = clips.firstIndex(where: { $0.id == clip.id }) else { return }
-            if keepAfter { clips[index].trimIn = at } else { clips[index].trimOut = at }
+            if let index = clips.firstIndex(where: { $0.id == clip.id }) { clips[index] = trimmed }
         }
-        selectedClipID = clip.id
         if keepAfter { player.seek(to: start) }
     }
 
