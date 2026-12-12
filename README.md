@@ -66,6 +66,13 @@ microphone, skipping sources its mode does not record); each track also carries
 its role as its track name. All tracks share the host clock, so they start and
 end together.
 
+Edits never touch the movies. Each entry of `clips` plays `trimIn..trimOut` of
+its file minus the ranges in `cuts` (seconds of the file), at `speed`, with an
+optional `layoutOverride`; a split makes two entries of the same file, so a
+file is deleted only with its last entry (or with the project). The project's
+`style` holds the look. Fields added later decode with defaults, so older
+`project.json` files still open.
+
 ## Layout
 
 - `Sources/Ciak/App` app entry, recorder state, editor state (edits, undo,
