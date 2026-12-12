@@ -54,6 +54,7 @@ struct ClipAudio {
             }
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size
+            guard count > 0 else { continue }
             let old = samples.count
             samples.append(contentsOf: repeatElement(0, count: count))
             _ = samples.withUnsafeMutableBufferPointer { pointer in

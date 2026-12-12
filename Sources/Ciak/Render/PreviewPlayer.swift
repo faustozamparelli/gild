@@ -57,8 +57,10 @@ final class PreviewPlayer {
     /// Shows the edited video of `clips` with `style`.
     func show(clips: [Clip], style: VideoStyle, folder: URL) {
         if clips == builtClips, folder == builtFolder {
-            guard style != builtStyle, let video, let item = player.currentItem else { return }
+            guard style != builtStyle else { return }
+            // While a rebuild runs, it picks up this style when it finishes.
             builtStyle = style
+            guard let video, let item = player.currentItem else { return }
             item.videoComposition = video.videoComposition(style: style, renderSize: Self.renderSize)
             item.audioMix = video.audioMix(style: style)
             if !isPlaying { seek(to: time) }  // redraw the paused frame
@@ -76,6 +78,7 @@ final class PreviewPlayer {
             do {
                 let video = try await EditedVideo.build(clips: clips, folder: folder)
                 guard !Task.isCancelled else { return }
+                let style = builtStyle ?? style  // the latest, if it changed meanwhile
                 let item = AVPlayerItem(asset: video.composition)
                 item.videoComposition = video.videoComposition(style: style, renderSize: Self.renderSize)
                 item.audioMix = video.audioMix(style: style)
