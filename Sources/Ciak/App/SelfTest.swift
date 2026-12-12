@@ -40,6 +40,14 @@ struct SelfTest {
 
         state.newProject()
         state.mode = mode
+        guard let window = await TestWindow.select(in: state) else {
+            note("FAIL: cannot capture the test window; not recording")
+            let url = ProjectStore.defaultRoot.deletingLastPathComponent().appendingPathComponent("selftest.log")
+            try? (log.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+            NSApp.terminate(nil)
+            return
+        }
+        note("test window: \(window)")
         await state.applySources()
         note("message before start: \(state.message ?? "none")")
         // Let the sources warm up as they would with the window open.
@@ -113,9 +121,15 @@ struct EditorSelfTest {
         }
     }
 
-    private func recordTwoClips(seconds: Double, log: Log) async {
+    /// Returns false (recording nothing) if the test window cannot be captured.
+    private func recordTwoClips(seconds: Double, log: Log) async -> Bool {
         state.newProject()
         state.mode = .faceAndScreen
+        guard let window = await TestWindow.select(in: state) else {
+            log.note("FAIL: cannot capture the test window; not recording")
+            return false
+        }
+        log.note("test window: \(window)")
         await state.applySources()
         try? await Task.sleep(for: .seconds(1))
         state.record()
@@ -127,6 +141,73 @@ struct EditorSelfTest {
         state.stop()
         while state.finishingCount > 0 { try? await Task.sleep(for: .milliseconds(50)) }
         log.note("message: \(state.message ?? "none")")
+        return true
+    }
+
+    private func waitForFinishing() async {
+        while state.finishingCount > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+    }
+
+    /// Edits around takes that are still being finished, after recording two
+    /// clips: undo must bring back finished clips as finished, "Discard last"
+    /// must delete only its own take's file, and trims must never empty a clip.
+    /// Leaves the two clips as they were.
+    private func checkUndoAndDiscard(log: Log) async {
+        guard let project = state.project, project.editedClips.count == 2 else { return }
+        let first = project.editedClips[0], second = project.editedClips[1]
+        let folder = state.store.clipsFolder(for: project.id)
+        func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) }
+        func check(_ ok: Bool, _ what: String) { log.note("\(ok ? "OK" : "FAIL"): \(what)") }
+
+        // Delete clip 1 in the editor (its file stays for undo).
+        editor.selectedClipID = first.id
+        editor.deleteSelected()
+        // Record a take and edit while it is still being finished.
+        state.record()
+        try? await Task.sleep(for: .seconds(1))
+        state.pause()
+        editor.setSpeed(1.25, for: second.id)
+        state.stop()
+        await waitForFinishing()
+        editor.undo()
+        let take = state.project?.clips.last
+        check(take?.status == .complete && (take?.duration ?? 0) > 0.5 && take?.fileName != second.fileName,
+              "undo keeps the finished take finished (\(take?.status.rawValue ?? "none"), \(String(format: "%.2f", take?.duration ?? 0)) s)")
+        state.discardLast()
+        // Discard a take right after pausing, while its file is being finished.
+        state.record()
+        let discarded = state.project?.clips.last?.fileName ?? "?"
+        try? await Task.sleep(for: .seconds(1))
+        state.pause()
+        state.discardLast()
+        state.stop()
+        await waitForFinishing()
+        check(exists(first.fileName) && !exists(discarded) && take.map { !exists($0.fileName) } == true,
+              "discard deletes only its take (\(first.fileName) kept, \(discarded) and \(take?.fileName ?? "?") gone)")
+        editor.undo()
+        let restored = state.project?.editedClips ?? []
+        check(restored.map(\.id) == [first.id, second.id] && restored == [first, second], "undo brings clip 1 back unchanged")
+
+        // Trims at a clip's edge, or with the playhead in another clip, change nothing.
+        await waitForPreview()
+        try? await Task.sleep(for: .milliseconds(500))
+        let before = state.project?.clips
+        editor.selectedClipID = first.id
+        editor.player.seek(to: 0)
+        editor.trimAtPlayhead(keepAfter: false)
+        editor.selectedClipID = second.id
+        editor.player.seek(to: first.editedDuration / 2)  // inside clip 1
+        editor.trimAtPlayhead(keepAfter: true)
+        editor.player.seek(to: editor.player.duration)
+        editor.trimAtPlayhead(keepAfter: false)
+        check(state.project?.clips == before && !(state.project?.editedClips.contains { $0.editedDuration <= 0 } ?? true),
+              "trims at the edges keep every clip")
+        // A real trim with the playhead in another clip trims the selected one.
+        editor.selectedClipID = second.id
+        editor.player.seek(to: first.editedDuration / 2)
+        editor.trimAtPlayhead(keepAfter: false)
+        check(state.project?.clips == before, "end trim with the playhead before the selected clip does nothing")
+        editor.selectedClipID = nil
     }
 
     private func waitForPreview() async {
@@ -137,7 +218,8 @@ struct EditorSelfTest {
         let log = Log()
         defer { log.write(); NSApp.terminate(nil) }
         try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        await recordTwoClips(seconds: 3, log: log)
+        guard await recordTwoClips(seconds: 3, log: log) else { return }
+        await checkUndoAndDiscard(log: log)
         guard let project = state.project, project.editedClips.count == 2 else {
             log.note("FAIL: expected 2 clips, got \(state.project?.editedClips.count ?? 0)")
             return
@@ -208,7 +290,7 @@ struct EditorSelfTest {
         defer { log.write(); NSApp.terminate(nil) }
         try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         log.note("idle before recording: " + (await Usage.measure(seconds: 5)))
-        await recordTwoClips(seconds: 8, log: log)
+        guard await recordTwoClips(seconds: 8, log: log) else { return }
         await waitForPreview()
         editor.selectedClipID = state.project?.editedClips.last?.id
         editor.player.seek(to: (state.project?.editedClips.first?.editedDuration ?? 0) * 0.6)
@@ -265,6 +347,59 @@ struct EditorSelfTest {
         } catch {
             log.note("screenshot failed: \(error.localizedDescription)")
         }
+    }
+}
+
+/// A small window the self-tests record instead of the user's screen: a
+/// solid colour with a counter that changes every frame (window capture only
+/// delivers frames when the content changes).
+@MainActor
+enum TestWindow {
+    private static var window: NSWindow?
+    private static var label: NSTextField?
+    private static var timer: Timer?
+    private static var frame = 0
+
+    /// Shows the window and makes it the recorder's screen source. Returns
+    /// its source id, or nil if it cannot be captured (the test must then
+    /// stop rather than record the screen).
+    static func select(in state: AppState) async -> String? {
+        if window == nil {
+            let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 640, height: 360),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.title = "Gild self-test"
+            window.isReleasedWhenClosed = false
+            window.level = .floating  // kept above the editor window, in view
+            window.backgroundColor = NSColor(red: 0.1, green: 0.45, blue: 0.3, alpha: 1)
+            let label = NSTextField(labelWithString: "0")
+            label.font = .monospacedDigitSystemFont(ofSize: 96, weight: .bold)
+            label.textColor = .white
+            label.frame = NSRect(x: 40, y: 120, width: 560, height: 120)
+            window.contentView?.addSubview(label)
+            window.orderFrontRegardless()
+            self.window = window
+            self.label = label
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
+                MainActor.assumeIsolated { tick() }
+            }
+            try? await Task.sleep(for: .milliseconds(500))  // let the window server list it
+        }
+        guard let window else { return nil }
+        await state.refreshSources()
+        let id = "window-\(window.windowNumber)"
+        guard (try? await CaptureSources.shareableContent())?.windows.contains(where: { $0.windowID == CGWindowID(window.windowNumber) }) == true
+        else { return nil }
+        if !state.screenChoices.contains(where: { $0.id == id }) {
+            state.screenChoices.append(ScreenChoice(id: id, title: "Self-test window"))
+        }
+        state.selectedScreenID = id
+        return id
+    }
+
+    private static func tick() {
+        frame += 1
+        label?.stringValue = "\(frame)"
+        label?.frame.origin.x = 40 + CGFloat(frame % 60) * 4
     }
 }
 

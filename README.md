@@ -45,11 +45,17 @@ clips are deleted, so only the video remains. A failed export keeps them.
 Headless engine check: `open -n build/Gild.app --args --selftest 6` records a
 short test project (add `--selftest-mode=face` or `=screen` for other modes)
 and writes a report to `~/Library/Application Support/Ciak/selftest.log`.
+The self-tests never record your screen: they open a small green window with
+a running counter and record that window (plus the camera and microphone).
+While the Mac is locked the window gives no frames, so clips lack a screen
+track.
 
 Editor checks (add `--projects-root=<folder>` to keep test projects, and the
 log, out of the real projects folder):
 
-- `--selftest-export --selftest-out=<folder>` records two clips, splits, cuts,
+- `--selftest-export --selftest-out=<folder>` records two clips, checks undo
+  and Discard last around takes still being finished and that trims never
+  empty a clip, then splits, cuts,
   speeds up and re-lays them out, exports `export.mp4`, checks its duration
   against the edit, saves three frames as PNGs and deletes the project.
 - `--selftest-ui --selftest-out=<folder>` records two 8 s clips, saves a
@@ -76,7 +82,7 @@ with Discard last (the whole last take) or with the project after export. The pr
 
 ## Transcripts
 
-Each finished clip is transcribed in the background (Parakeet TDT 0.6B v3
+Each finished clip is transcribed in the background (waiting while a clip is recording, so recording stays light) (Parakeet TDT 0.6B v3
 through FluidAudio, on device, Italian and English) from its microphone track.
 The result goes to `transcripts/<clip name>.json` in the project folder: words
 with clip-time start/end and confidence, the full text, a guessed language and
