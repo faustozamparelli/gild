@@ -7,9 +7,17 @@ import Observation
 @MainActor
 @Observable
 final class PreviewPlayer {
+    /// Drawn smaller than the export (same picture, scaled): the preview is
+    /// at most ~1000 points wide on screen, and this halves the pixels drawn.
+    static var renderSize = CGSize(width: 1280, height: 720)
     @ObservationIgnored let player = AVPlayer()
-    /// Playhead, in seconds of the edited video.
-    private(set) var time: Double = 0
+    /// Playhead, in seconds of the edited video. Not observed: it changes 30
+    /// times a second while playing, so the playhead and time label get it
+    /// through `addTimeListener` and draw it on layers without SwiftUI.
+    @ObservationIgnored private(set) var time: Double = 0 {
+        didSet { timeListeners.values.forEach { $0(time) } }
+    }
+    @ObservationIgnored private var timeListeners: [UUID: (Double) -> Void] = [:]
     private(set) var duration: Double = 0
     private(set) var isPlaying = false
     private(set) var error: String?
@@ -36,12 +44,22 @@ final class PreviewPlayer {
         }
     }
 
+    /// Calls `listener` with the playhead time now and whenever it moves.
+    func addTimeListener(_ listener: @escaping (Double) -> Void) -> UUID {
+        let id = UUID()
+        timeListeners[id] = listener
+        listener(time)
+        return id
+    }
+
+    func removeTimeListener(_ id: UUID) { timeListeners[id] = nil }
+
     /// Shows the edited video of `clips` with `style`.
     func show(clips: [Clip], style: VideoStyle, folder: URL) {
         if clips == builtClips, folder == builtFolder {
             guard style != builtStyle, let video, let item = player.currentItem else { return }
             builtStyle = style
-            item.videoComposition = video.videoComposition(style: style)
+            item.videoComposition = video.videoComposition(style: style, renderSize: Self.renderSize)
             item.audioMix = video.audioMix(style: style)
             if !isPlaying { seek(to: time) }  // redraw the paused frame
             return
@@ -59,7 +77,7 @@ final class PreviewPlayer {
                 let video = try await EditedVideo.build(clips: clips, folder: folder)
                 guard !Task.isCancelled else { return }
                 let item = AVPlayerItem(asset: video.composition)
-                item.videoComposition = video.videoComposition(style: style)
+                item.videoComposition = video.videoComposition(style: style, renderSize: Self.renderSize)
                 item.audioMix = video.audioMix(style: style)
                 item.audioTimePitchAlgorithm = .spectral
                 let keep = time
@@ -94,6 +112,11 @@ final class PreviewPlayer {
     }
 
     func pause() { player.pause() }
+
+    /// Frames the player dropped so far (from the item's access log).
+    var droppedFrames: Int {
+        player.currentItem?.accessLog()?.events.reduce(0) { $0 + max(0, $1.numberOfDroppedVideoFrames) } ?? 0
+    }
 
     func seek(to seconds: Double) {
         let target = max(0, min(seconds, duration))

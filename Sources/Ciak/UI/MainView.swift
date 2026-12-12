@@ -216,9 +216,8 @@ private struct TransportBar: View {
             }
             .disabled(!editor.showsProject)
             .help("Play or pause (Space)")
-            Text("\(formatTime(player.time, tenths: true)) / \(formatTime(player.duration, tenths: true))")
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
+            TimeLabel(player: player, duration: player.duration)
+                .fixedSize()
             if hasClips, editor.state.phase != .recording {
                 Picker("Preview", selection: Binding(get: { editor.showsCamera }, set: { editor.showsCamera = $0 })) {
                     Text("Video").tag(false)
@@ -252,4 +251,40 @@ func formatTime(_ seconds: Double, tenths: Bool = false) -> String {
     let whole = Int(value)
     if tenths { return String(format: "%d:%02d.%d", whole / 60, whole % 60, Int((value - Double(whole)) * 10)) }
     return String(format: "%d:%02d", whole / 60, whole % 60)
+}
+
+/// "playhead / duration", updated by the player's time listener on an
+/// AppKit label (no SwiftUI work while playing).
+private struct TimeLabel: NSViewRepresentable {
+    let player: PreviewPlayer
+    let duration: Double
+
+    func makeNSView(context: Context) -> Label {
+        let label = Label(labelWithString: "")
+        label.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        label.textColor = .secondaryLabelColor
+        label.player = player
+        label.listener = player.addTimeListener { [weak label] time in label?.show(time) }
+        return label
+    }
+
+    func updateNSView(_ label: Label, context: Context) {
+        label.duration = duration
+        label.show(player.time)
+    }
+
+    static func dismantleNSView(_ label: Label, coordinator: ()) {
+        if let id = label.listener { MainActor.assumeIsolated { label.player?.removeTimeListener(id) } }
+    }
+
+    final class Label: NSTextField {
+        var duration = 0.0
+        var listener: UUID?
+        weak var player: PreviewPlayer?
+
+        func show(_ time: Double) {
+            // Same width for any time up to 99 minutes, so the layout never moves.
+            stringValue = "\(formatTime(time, tenths: true)) / \(formatTime(duration, tenths: true))"
+        }
+    }
 }

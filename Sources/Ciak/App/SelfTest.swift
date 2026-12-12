@@ -215,14 +215,32 @@ struct EditorSelfTest {
         try? await Task.sleep(for: .seconds(2))
         await screenshot(log: log)
         log.note("idle with editor: " + (await Usage.measure(seconds: 5)))
-        editor.player.seek(to: 0)
-        editor.player.togglePlay()
-        log.note("playing preview: " + (await Usage.measure(seconds: 8)))
-        editor.player.pause()
-        if let project = state.project {
-            try? state.deleteProject()
-            log.note("deleted project \(project.id)")
+        for size in [CGSize(width: 1280, height: 720), EditedVideo.canvas, CGSize(width: 1280, height: 720)] {
+            PreviewPlayer.renderSize = size
+            editor.player.clear()
+            editor.refreshPreview()
+            await waitForPreview()
+            editor.player.togglePlay()
+            try? await Task.sleep(for: .seconds(3))  // decoder and GPU warm-up
+            // Lets an outside profiler know playback is being measured.
+            FileManager.default.createFile(atPath: output.appendingPathComponent("playing-\(Int(size.width))").path, contents: nil)
+            log.note("playing preview at \(Int(size.width))x\(Int(size.height)): " + (await Usage.measure(seconds: 8)) + ", dropped frames \(editor.player.droppedFrames)")
+            editor.player.pause()
         }
+        PreviewPlayer.renderSize = CGSize(width: 1280, height: 720)
+        let length = state.project?.editedDuration ?? 0
+        for hevc in [false, true] {
+            editor.exportsHEVC = hevc
+            let url = output.appendingPathComponent(hevc ? "export-hevc.mp4" : "export.mp4")
+            if let seconds = await editor.export(to: url, deleteProject: hevc) {
+                let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? Int ?? 0) / 1_000_000
+                log.note("export \(hevc ? "HEVC" : "H.264"): \(String(format: "%.2f", seconds)) s for \(String(format: "%.2f", length)) s = \(String(format: "%.1f", length / seconds))x real time, \(size) MB")
+            } else {
+                log.note("FAIL: export \(state.message ?? "")")
+            }
+        }
+        editor.exportsHEVC = false
+        log.note("project after export: \(state.project == nil ? "deleted" : "kept"), thumbnails cached: \(editor.thumbnails.frames.count)")
     }
 
     private func screenshot(log: Log) async {

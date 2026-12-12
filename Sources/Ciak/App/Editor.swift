@@ -268,6 +268,7 @@ final class Editor {
         if deleteProject {
             do {
                 try state.deleteProject()
+                projectChanged()
                 undoStack = []
                 canUndo = false
                 selectedClipID = nil

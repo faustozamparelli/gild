@@ -12,14 +12,15 @@ final class Thumbnails {
         var image: CGImage
     }
 
+    /// By file path (file names repeat across projects).
     private(set) var frames: [String: [Frame]] = [:]
     @ObservationIgnored private var pending: Set<String> = []
 
     /// Starts making pictures for `clip` if it has none yet.
     func request(_ clip: Clip, url: URL) {
-        guard clip.status == .complete, frames[clip.fileName] == nil, !pending.contains(clip.fileName) else { return }
-        pending.insert(clip.fileName)
-        let name = clip.fileName
+        let name = url.path
+        guard clip.status == .complete, frames[name] == nil, !pending.contains(name) else { return }
+        pending.insert(name)
         let role: TrackRole = clip.hasScreen ? .screen : .camera
         let trackID = CMPersistentTrackID((clip.tracks.firstIndex(of: role) ?? 0) + 1)
         let duration = clip.duration
@@ -38,9 +39,9 @@ final class Thumbnails {
         pending = []
     }
 
-    /// The picture closest to file time `time`.
-    func image(for fileName: String, at time: Double) -> CGImage? {
-        frames[fileName]?.min { abs($0.time - time) < abs($1.time - time) }?.image
+    /// The picture of the file at `url` closest to file time `time`.
+    func image(for url: URL, at time: Double) -> CGImage? {
+        frames[url.path]?.min { abs($0.time - time) < abs($1.time - time) }?.image
     }
 
     nonisolated private static func make(url: URL, trackID: CMPersistentTrackID, duration: Double, mirrored: Bool) async -> [Frame] {

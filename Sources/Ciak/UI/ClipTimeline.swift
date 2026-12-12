@@ -1,3 +1,4 @@
+import QuartzCore
 import SwiftUI
 
 /// Where each clip sits in the timeline. Widths follow edited duration,
@@ -75,7 +76,8 @@ struct ClipTimeline: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 ForEach(layout.items) { item in
-                    ClipTile(item: item, selected: item.id == editor.selectedClipID, thumbnails: editor.thumbnails)
+                    ClipTile(item: item, selected: item.id == editor.selectedClipID, thumbnails: editor.thumbnails,
+                             url: project.map { editor.state.store.clipURL(item.clip, in: $0) })
                         .frame(width: item.width, height: Self.height)
                         .offset(x: item.x)
                 }
@@ -86,6 +88,8 @@ struct ClipTimeline: View {
                 }
                 if !layout.items.isEmpty {
                     Playhead(player: editor.player, layout: layout)
+                        .frame(width: max(1, layout.contentWidth), height: Self.height + 4)
+                        .offset(y: -2)
                 }
             }
             .contentShape(Rectangle())
@@ -109,6 +113,7 @@ private struct ClipTile: View {
     let item: TimelineLayout.Item
     let selected: Bool
     let thumbnails: Thumbnails
+    let url: URL?
 
     var body: some View {
         let clip = item.clip
@@ -118,7 +123,7 @@ private struct ClipTile: View {
                 ForEach(0..<count, id: \.self) { index in
                     let offset = item.duration * (Double(index) + 0.5) / Double(count)
                     Group {
-                        if let image = thumbnails.image(for: clip.fileName, at: clip.sourceTime(atEditedOffset: offset)) {
+                        if let url, let image = thumbnails.image(for: url, at: clip.sourceTime(atEditedOffset: offset)) {
                             Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fill)
                         } else {
                             Color.gray.opacity(0.35)
@@ -174,20 +179,68 @@ private struct PendingTile: View {
     }
 }
 
-/// Reads only the playhead time, so playback re-renders this line and nothing else.
-private struct Playhead: View {
+/// The playhead line, moved on a Core Animation layer by the player's time
+/// listener, so playback never re-renders SwiftUI views. Clicks pass through.
+private struct Playhead: NSViewRepresentable {
     let player: PreviewPlayer
     let layout: TimelineLayout
 
-    var body: some View {
-        let x = layout.x(for: player.time)
-        ZStack(alignment: .top) {
-            Rectangle().fill(.white).frame(width: 2).shadow(radius: 1)
-            Circle().fill(.white).frame(width: 10, height: 10).offset(y: -4).shadow(radius: 1)
+    func makeNSView(context: Context) -> PlayheadView {
+        let view = PlayheadView()
+        view.timeline = layout
+        view.player = player
+        view.listener = player.addTimeListener { [weak view] time in view?.show(time) }
+        return view
+    }
+
+    func updateNSView(_ view: PlayheadView, context: Context) {
+        view.timeline = layout
+        view.show(player.time)
+    }
+
+    static func dismantleNSView(_ view: PlayheadView, coordinator: ()) {
+        if let id = view.listener { MainActor.assumeIsolated { view.player?.removeTimeListener(id) } }
+    }
+
+    final class PlayheadView: NSView {
+        var timeline: TimelineLayout?
+        var listener: UUID?
+        weak var player: PreviewPlayer?
+        private let line = CALayer()
+        private let knob = CALayer()
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            for part in [line, knob] {
+                part.backgroundColor = NSColor.white.cgColor
+                part.shadowOpacity = 0.5
+                part.shadowRadius = 1
+                part.shadowOffset = .zero
+                layer?.addSublayer(part)
+            }
+            knob.cornerRadius = 5
         }
-        .frame(width: 10, height: ClipTimeline.height + 8)
-        .offset(x: x - 5, y: -2)
-        .allowsHitTesting(false)
+
+        required init?(coder: NSCoder) { fatalError("not used") }
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func show(_ time: Double) {
+            guard let timeline else { return }
+            let x = timeline.x(for: time)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            line.frame = CGRect(x: x - 1, y: 0, width: 2, height: bounds.height)
+            knob.frame = CGRect(x: x - 5, y: -4, width: 10, height: 10)
+            CATransaction.commit()
+        }
+
+        override func layout() {
+            super.layout()
+            if let player { show(player.time) }
+        }
     }
 }
 
