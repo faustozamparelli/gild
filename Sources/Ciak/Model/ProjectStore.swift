@@ -10,8 +10,15 @@ struct ProjectStore {
         self.root = root
     }
 
+    /// `--projects-root=<folder>` in the launch arguments puts projects (and
+    /// the self-test log, next to them) elsewhere, so tests never touch, or
+    /// crash-recover, the real projects.
     static var defaultRoot: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        if let custom = CommandLine.arguments.first(where: { $0.hasPrefix("--projects-root=") }) {
+            return URL(fileURLWithPath: String(custom.dropFirst("--projects-root=".count)), isDirectory: true)
+                .appendingPathComponent("Projects", isDirectory: true)
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Ciak/Projects", isDirectory: true)
     }
 

@@ -3,15 +3,20 @@ import SwiftUI
 @main
 struct CiakApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
-    @ViewState private var state = AppState()
+    @ViewState private var editor = Editor(state: AppState())
 
     var body: some Scene {
-        Window("Ciak", id: "recorder") {
-            RecorderView(state: state)
-                .task { await state.start() }
+        Window("Ciak", id: "main") {
+            MainView(editor: editor)
+                .task {
+                    await editor.state.start()
+                    editor.projectChanged()
+                    await SelfTest.runFromArguments(editor: editor)
+                }
         }
-        .windowResizability(.contentSize)
-        // Always open the recorder at launch; never restore it closed.
+        .defaultSize(width: 1280, height: 820)
+        .windowResizability(.contentMinSize)
+        // Always open the window at launch; never restore it closed.
         .defaultLaunchBehavior(.presented)
         .restorationBehavior(.disabled)
     }
