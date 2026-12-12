@@ -99,14 +99,14 @@ enum TranscriptHooks {
 
             let start = Date()
             service.load(project: created, store: store)
-            while let status = service.status(of: clip.id), status == .queued || status == .transcribing {
+            while let status = service.status(of: clip, in: created.id), status == .queued || status == .transcribing {
                 try await Task.sleep(for: .milliseconds(50))
             }
-            note("status: \(String(describing: service.status(of: clip.id)!)) after \(String(format: "%.2f", Date().timeIntervalSince(start))) s")
+            note("status: \(String(describing: service.status(of: clip, in: created.id)!)) after \(String(format: "%.2f", Date().timeIntervalSince(start))) s")
 
             while Date().timeIntervalSince(start) < loopSeconds {
                 service.retranscribe(clip, in: created, store: store)
-                while let status = service.status(of: clip.id), status == .queued || status == .transcribing {
+                while let status = service.status(of: clip, in: created.id), status == .queued || status == .transcribing {
                     try await Task.sleep(for: .milliseconds(50))
                 }
             }
@@ -116,7 +116,7 @@ enum TranscriptHooks {
                             run.loadSeconds.map { String(format: "%.2f s", $0) } ?? "-", run.transcribeSeconds,
                             run.audioSeconds / max(run.transcribeSeconds, 0.001)))
             }
-            if let transcript = service.transcript(of: clip.id) {
+            if let transcript = service.transcript(of: clip, in: created.id) {
                 note("language: \(transcript.language ?? "unknown"), source track: \(transcript.sourceTrack.rawValue)")
                 note("text: \(transcript.text)")
                 for word in transcript.words {

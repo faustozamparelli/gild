@@ -54,8 +54,13 @@ enum TranscriptFiles {
         return transcript
     }
 
+    /// Creates `transcripts/` if needed, but never the project folder: a
+    /// project deleted meanwhile (after export) is not brought back.
     static func write(_ transcript: ClipTranscript, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let folder = url.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: folder.path) {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601

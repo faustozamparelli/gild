@@ -154,6 +154,9 @@ struct Clip: Codable, Identifiable, Hashable {
         return ranges.last?.end ?? trimIn
     }
 
+    /// Whether file time `time` plays in this entry (inside a kept range).
+    func plays(_ time: Double) -> Bool { keptRanges.contains { time >= $0.start && time < $0.end } }
+
     /// Edited offset of file time `time` (the start of the next kept part if `time` was cut).
     func editedOffset(ofSourceTime time: Double) -> Double {
         var offset = 0.0

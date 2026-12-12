@@ -26,13 +26,27 @@ struct TranscriptPanel: View {
     @ViewState private var unticked: Set<String> = []
 
     private var clips: [Clip] {
-        let clips = project.completeClips
+        let clips = project.editedClips
         if let selectedClipID, let clip = clips.first(where: { $0.id == selectedClipID }) { return [clip] }
         return clips
     }
 
+    private func transcript(_ clip: Clip) -> ClipTranscript? { service.transcript(of: clip, in: project.id) }
+
+    /// Findings in the part of the file this entry plays (several entries
+    /// share a file after a split; each shows and cuts only its own part).
+    /// A finding belongs to the entry that plays its middle; its cut is
+    /// limited to the entry's trim.
     private func findings(_ clip: Clip) -> [TranscriptFinding] {
-        service.transcript(of: clip.id).map { TranscriptAnalysis.findings(in: $0, settings: settings) } ?? []
+        guard let transcript = transcript(clip) else { return [] }
+        return TranscriptAnalysis.findings(in: transcript, settings: settings).compactMap { finding in
+            guard clip.plays((finding.start + finding.end) / 2) else { return nil }
+            let lower = max(finding.cut.lowerBound, clip.trimIn), upper = min(finding.cut.upperBound, clip.playEnd)
+            guard upper > lower else { return nil }
+            var finding = finding
+            finding.cut = lower...upper
+            return finding
+        }
     }
 
     private func key(_ clip: Clip, _ finding: TranscriptFinding) -> String { "\(clip.id)/\(finding.id)" }
@@ -120,16 +134,17 @@ struct TranscriptPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text((clip.fileName as NSString).deletingPathExtension).font(.subheadline.weight(.semibold))
-                Text(Self.time(clip.duration)).foregroundStyle(.secondary).monospacedDigit()
+                Text(Self.time(clip.trimIn) + "–" + Self.time(clip.playEnd)).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
                 statusLabel(clip)
             }
-            if let transcript = service.transcript(of: clip.id) {
-                if transcript.words.isEmpty {
+            if let transcript = transcript(clip) {
+                let items = items(transcript, findings(clip), clip: clip)
+                if items.isEmpty {
                     Text("No speech.").foregroundStyle(.secondary)
                 } else {
                     FlowLayout(spacing: 4, lineSpacing: 6) {
-                        ForEach(items(transcript, findings(clip)), id: \.id) { item in itemView(item, clip: clip) }
+                        ForEach(items, id: \.id) { item in itemView(item, clip: clip) }
                     }
                 }
             }
@@ -138,11 +153,11 @@ struct TranscriptPanel: View {
 
     @ViewBuilder
     private func statusLabel(_ clip: Clip) -> some View {
-        switch service.status(of: clip.id) {
+        switch service.status(of: clip, in: project.id) {
         case .queued?: Text("Waiting").foregroundStyle(.secondary)
         case .transcribing?: HStack(spacing: 4) { ProgressView().controlSize(.mini); Text("Transcribing") }.foregroundStyle(.secondary)
         case .done?:
-            if let language = service.transcript(of: clip.id)?.language { Text(language.uppercased()).foregroundStyle(.secondary) }
+            if let language = transcript(clip)?.language { Text(language.uppercased()).foregroundStyle(.secondary) }
         case .failed(let message)?:
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
@@ -170,21 +185,26 @@ struct TranscriptPanel: View {
         }
     }
 
-    /// Words in order with silences between them and fillers in place of their
-    /// word. A timestamp opens the transcript and follows every silence.
-    private func items(_ transcript: ClipTranscript, _ findings: [TranscriptFinding]) -> [Item] {
+    /// The words `clip` plays, in order, with silences between them and
+    /// fillers in place of their word. A timestamp opens the transcript and
+    /// follows every silence.
+    private func items(_ transcript: ClipTranscript, _ findings: [TranscriptFinding], clip: Clip) -> [Item] {
         var items: [Item] = []
         let silences = Dictionary(grouping: findings.filter { $0.kind == .silence }, by: \.wordIndex)
         let fillers = Dictionary(uniqueKeysWithValues: findings.filter { $0.kind == .filler }.map { ($0.wordIndex, $0) })
+        var needsTime = true
         for index in 0...transcript.words.count {
             for silence in silences[index] ?? [] {
                 items.append(.finding(silence, nil))
-                if index < transcript.words.count { items.append(.time(transcript.words[index].start)) }
+                needsTime = true
             }
-            if index == 0, (silences[0] ?? []).isEmpty, let first = transcript.words.first { items.append(.time(first.start)) }
             guard index < transcript.words.count else { break }
             let word = transcript.words[index]
-            if let filler = fillers[index] { items.append(.finding(filler, word)) } else { items.append(.word(index, word)) }
+            let filler = fillers[index]
+            guard filler != nil || clip.plays((word.start + word.end) / 2) else { continue }
+            if needsTime { items.append(.time(word.start)) }
+            needsTime = false
+            items.append(filler.map { .finding($0, word) } ?? .word(index, word))
         }
         return items
     }

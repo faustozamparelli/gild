@@ -25,10 +25,19 @@ final class TranscriptionService {
         case installed
     }
 
-    /// Per clip ID.
-    private(set) var statuses: [UUID: Status] = [:]
-    private(set) var transcripts: [UUID: ClipTranscript] = [:]
+    /// A recorded file. Transcripts belong to files, not editor entries: the
+    /// entries of a split file share one.
+    struct FileKey: Hashable {
+        var projectID: UUID
+        var fileName: String
+    }
+
+    private(set) var statuses: [FileKey: Status] = [:]
+    private(set) var transcripts: [FileKey: ClipTranscript] = [:]
     private(set) var modelState: ModelState = .unknown
+    /// True while the recorder is recording: queued work waits, so recording
+    /// stays as light as possible.
+    @ObservationIgnored private(set) var isHeld = false
 
     /// Last transcription's numbers, for the self-test log.
     struct Run {
@@ -41,10 +50,10 @@ final class TranscriptionService {
     @ObservationIgnored private(set) var runs: [Run] = []
 
     private struct Job {
-        var clipID: UUID
-        var clipFileName: String
+        var key: FileKey
         var clipURL: URL
         var sidecarURL: URL
+        var clipFileName: String { key.fileName }
     }
 
     @ObservationIgnored private var queue: [Job] = []
@@ -53,41 +62,62 @@ final class TranscriptionService {
     @ObservationIgnored private let engine = SpeechEngine()
     /// The model is freed after this long without work (it takes ~1 s to load again).
     @ObservationIgnored var idleUnloadSeconds: TimeInterval = 120
+    /// The recorder's project last seen by `watch`.
+    @ObservationIgnored private var watchedProjectID: UUID?
 
-    func status(of clipID: UUID) -> Status? { statuses[clipID] }
-    func transcript(of clipID: UUID) -> ClipTranscript? { transcripts[clipID] }
+    func status(of clip: Clip, in projectID: UUID) -> Status? { statuses[FileKey(projectID: projectID, fileName: clip.fileName)] }
+    func transcript(of clip: Clip, in projectID: UUID) -> ClipTranscript? {
+        transcripts[FileKey(projectID: projectID, fileName: clip.fileName)]
+    }
 
-    /// Loads the transcripts already on disk for the project's finished clips
-    /// and queues the clips that have none. Cheap to call often: clips it
+    /// Loads the transcripts already on disk for the project's finished files
+    /// and queues the files that have none. Cheap to call often: files it
     /// already knows are skipped.
     func load(project: Project, store: ProjectStore = ProjectStore()) {
         let folder = store.folder(for: project.id)
-        for clip in project.clips where clip.status == .complete && !clip.isDeleted && statuses[clip.id] == nil {
+        for clip in project.clips where clip.status == .complete && !clip.isDeleted {
+            let key = FileKey(projectID: project.id, fileName: clip.fileName)
+            guard statuses[key] == nil else { continue }
             let sidecar = TranscriptFiles.url(clipFileName: clip.fileName, projectFolder: folder)
             if let transcript = TranscriptFiles.read(sidecar) {
-                transcripts[clip.id] = transcript
-                statuses[clip.id] = .done
+                transcripts[key] = transcript
+                statuses[key] = .done
             } else {
-                enqueue(Job(clipID: clip.id, clipFileName: clip.fileName, clipURL: store.clipURL(clip, in: project), sidecarURL: sidecar))
+                enqueue(Job(key: key, clipURL: store.clipURL(clip, in: project), sidecarURL: sidecar))
             }
         }
     }
 
-    /// Transcribes the clip again (replacing its sidecar).
+    /// Transcribes the clip's file again (replacing its sidecar).
     func retranscribe(_ clip: Clip, in project: Project, store: ProjectStore = ProjectStore()) {
         let folder = store.folder(for: project.id)
-        enqueue(Job(clipID: clip.id, clipFileName: clip.fileName, clipURL: store.clipURL(clip, in: project),
+        enqueue(Job(key: FileKey(projectID: project.id, fileName: clip.fileName), clipURL: store.clipURL(clip, in: project),
                     sidecarURL: TranscriptFiles.url(clipFileName: clip.fileName, projectFolder: folder)))
     }
 
     /// Follows the recorder: every clip of its project that finishes gets
-    /// queued (and clips left untranscribed by an earlier session too).
+    /// queued (and clips left untranscribed by an earlier session too). Work
+    /// waits while a clip is recording, and the queue and results of a
+    /// project the recorder closes (or deletes after export) are dropped.
     func watch(_ state: AppState) {
-        // Tracks only the project, not this service's own state.
-        let project = withObservationTracking { state.project } onChange: { [weak self] in
+        // Tracks only the project and phase, not this service's own state.
+        let (project, phase) = withObservationTracking { (state.project, state.phase) } onChange: { [weak self] in
             Task { @MainActor in self?.watch(state) }
         }
+        if let old = watchedProjectID, old != project?.id { forget(projectID: old) }
+        watchedProjectID = project?.id
+        let held = phase == .recording
+        if held != isHeld {
+            isHeld = held
+            if !held { startWorker() }
+        }
         if let project { load(project: project, store: state.store) }
+    }
+
+    private func forget(projectID: UUID) {
+        queue.removeAll { $0.key.projectID == projectID }
+        statuses = statuses.filter { $0.key.projectID != projectID }
+        transcripts = transcripts.filter { $0.key.projectID != projectID }
     }
 
     /// Downloads the speech model into FluidAudio's shared folder, then
@@ -111,9 +141,9 @@ final class TranscriptionService {
     // MARK: Queue
 
     private func enqueue(_ job: Job) {
-        queue.removeAll { $0.clipID == job.clipID }
+        queue.removeAll { $0.key == job.key }
         queue.append(job)
-        statuses[job.clipID] = .queued
+        statuses[job.key] = .queued
         startWorker()
     }
 
@@ -123,12 +153,12 @@ final class TranscriptionService {
     }
 
     private func startWorker() {
-        guard worker == nil, !queue.isEmpty else { return }
+        guard worker == nil, !queue.isEmpty, !isHeld else { return }
         if modelState == .unknown || modelState == .installed {
             modelState = SpeechEngine.isModelInstalled ? .installed : .missing
         }
         guard modelState == .installed else {
-            for job in queue { statuses[job.clipID] = .modelMissing }
+            for job in queue { statuses[job.key] = .modelMissing }
             return
         }
         unloadTask?.cancel()
@@ -142,35 +172,37 @@ final class TranscriptionService {
     }
 
     private func nextJob() -> Job? {
-        guard !queue.isEmpty, modelState == .installed else {
+        guard !queue.isEmpty, modelState == .installed, !isHeld else {
             worker = nil
             scheduleUnload()
             return nil
         }
         let job = queue.removeFirst()
-        statuses[job.clipID] = .transcribing
+        statuses[job.key] = .transcribing
         return job
     }
 
     private func finish(_ job: Job, _ outcome: Result<(ClipTranscript, Run), Error>) {
+        // Its project was closed or deleted meanwhile (`forget` dropped its status).
+        guard statuses[job.key] != nil else { return }
         switch outcome {
         case .success(let (transcript, run)):
-            transcripts[job.clipID] = transcript
-            statuses[job.clipID] = .done
+            transcripts[job.key] = transcript
+            statuses[job.key] = .done
             runs.append(run)
         case .failure(TranscriptError.modelMissing):
             modelState = .missing
-            statuses[job.clipID] = .modelMissing
+            statuses[job.key] = .modelMissing
             queue.insert(job, at: 0)
         case .failure(let error):
             if !FileManager.default.fileExists(atPath: job.clipURL.path) {
                 // Discarded while waiting.
-                statuses[job.clipID] = nil
+                statuses[job.key] = nil
             } else {
-                statuses[job.clipID] = .failed(error.localizedDescription)
+                statuses[job.key] = .failed(error.localizedDescription)
             }
         }
-        if modelState == .missing { for job in queue { statuses[job.clipID] = .modelMissing } }
+        if modelState == .missing { for job in queue { statuses[job.key] = .modelMissing } }
     }
 
     private func scheduleUnload() {
