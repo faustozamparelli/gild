@@ -3,4 +3,4 @@
 set -eu
 cd "$(dirname "$0")/.."
 scripts/build.sh
-if [ $# -gt 0 ]; then open -n build/Ciak.app --args "$@"; else open build/Ciak.app; fi
+if [ $# -gt 0 ]; then open -n build/Gild.app --args "$@"; else open build/Gild.app; fi

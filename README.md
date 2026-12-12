@@ -1,6 +1,6 @@
-# Ciak
+# Gild
 
-A light native macOS recorder and editor for YouTube videos: it records the
+Gild (working code name Ciak) is a light native macOS recorder and editor for YouTube videos: it records the
 screen (a display or one window), the camera, the microphone and system audio
 into clips, which you then cut and arrange into one video.
 
@@ -12,7 +12,7 @@ image processing while recording. Requires macOS 15.
 Needs only the Command Line Tools (Swift 6).
 
 ```sh
-scripts/build.sh   # release build, assembles and signs build/Ciak.app
+scripts/build.sh   # release build, assembles and signs build/Gild.app
 scripts/run.sh     # builds, then opens the app
 ```
 
@@ -42,7 +42,7 @@ clips are deleted, so only the video remains. A failed export keeps them.
 
 ## Checks
 
-Headless engine check: `open -n build/Ciak.app --args --selftest 6` records a
+Headless engine check: `open -n build/Gild.app --args --selftest 6` records a
 short test project (add `--selftest-mode=face` or `=screen` for other modes)
 and writes a report to `~/Library/Application Support/Ciak/selftest.log`.
 
@@ -74,6 +74,22 @@ with Discard last (the whole last take) or with the project after export. The pr
 `style` holds the look. Fields added later decode with defaults, so older
 `project.json` files still open.
 
+## Transcripts
+
+Each finished clip is transcribed in the background (Parakeet TDT 0.6B v3
+through FluidAudio, on device, Italian and English) from its microphone track.
+The result goes to `transcripts/<clip name>.json` in the project folder: words
+with clip-time start/end and confidence, the full text, a guessed language and
+a loudness envelope used to tell real silences from noisy gaps. The model is
+read from `~/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3`
+(shared with other FluidAudio apps); if it is missing, the transcript panel
+offers to download it (~600 MB), never automatically.
+
+Check: `open -n build/Gild.app --args --selftest-transcript=<audio file>`
+transcribes the audio as a test clip and writes
+`~/Library/Application Support/Ciak/selftest-transcript.log`; add
+`--transcript-debug` to see the panel instead of quitting.
+
 ## Layout
 
 - `Sources/Ciak/App` app entry, recorder state, editor state (edits, undo,
@@ -83,3 +99,4 @@ with Discard last (the whole last take) or with the project after export. The pr
 - `Sources/Ciak/Render` the edited video: composition, Core Image compositor
   (shared by preview and export), export, thumbnails, preview player
 - `Sources/Ciak/UI` the window: top bar, preview, timeline, inspector
+- `Sources/Ciak/Transcript` transcription, silence/filler analysis, transcript panel

@@ -6,7 +6,7 @@ struct CiakApp: App {
     @ViewState private var editor = Editor(state: AppState())
 
     var body: some Scene {
-        Window("Ciak", id: "main") {
+        Window("Gild", id: "main") {
             MainView(editor: editor)
                 .task {
                     await editor.state.start()

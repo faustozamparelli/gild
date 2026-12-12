@@ -59,6 +59,7 @@ final class AppState {
     // MARK: Setup
 
     func start() async {
+        TranscriptHooks.attach(to: self)  // transcribes clips as they finish
         let camera = await AVCaptureDevice.requestAccess(for: .video)
         let microphone = await AVCaptureDevice.requestAccess(for: .audio)
         let screen = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()

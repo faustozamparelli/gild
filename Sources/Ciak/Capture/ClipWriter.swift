@@ -195,7 +195,7 @@ enum CaptureError: LocalizedError {
         switch self {
         case .missingSource(let name): "No \(name) source is available."
         case .writer(let message): "Recording failed: \(message)"
-        case .permission(let name): "Ciak has no \(name) permission. Allow it in System Settings > Privacy & Security."
+        case .permission(let name): "Gild has no \(name) permission. Allow it in System Settings > Privacy & Security."
         }
     }
 }

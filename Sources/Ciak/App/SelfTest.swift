@@ -244,7 +244,7 @@ struct EditorSelfTest {
     }
 
     private func screenshot(log: Log) async {
-        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.title == "Ciak" }) else {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.title == "Gild" }) else {
             log.note("screenshot: no window")
             return
         }

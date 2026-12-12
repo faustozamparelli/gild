@@ -21,7 +21,7 @@ struct Inspector: View {
             .formStyle(.grouped)
             Divider()
             TranscriptSlot(editor: editor)
-                .frame(height: 230)
+                .frame(height: 300)
         }
     }
 
