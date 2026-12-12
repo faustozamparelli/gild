@@ -41,6 +41,10 @@ final class AppState {
     @ObservationIgnored private var clipStartHost: Double = 0
     /// Clips whose file is still being finished.
     @ObservationIgnored private(set) var finishingCount = 0
+    /// Called after every save of the project (clips added, finished, edited).
+    @ObservationIgnored var onProjectSaved: (() -> Void)?
+    /// Called with the file name of a take deleted by "Discard last".
+    @ObservationIgnored var onTakeDiscarded: ((String) -> Void)?
 
     init() {
         engine.onLevel = { [weak self] level in
@@ -67,16 +71,6 @@ final class AppState {
         }
         await refreshSources()
         await applySources()
-
-        if let index = CommandLine.arguments.firstIndex(of: "--selftest") {
-            let args = CommandLine.arguments.dropFirst(index + 1)
-            let seconds = args.first.flatMap(Double.init) ?? 6
-            // A single token on purpose: a bare extra word in the launch
-            // arguments keeps SwiftUI from opening the window.
-            let mode = CommandLine.arguments.first { $0.hasPrefix("--selftest-mode=") }
-                .flatMap { RecordingMode(rawValue: String($0.dropFirst("--selftest-mode=".count))) } ?? .faceAndScreen
-            await SelfTest(state: self, seconds: seconds, mode: mode).run()
-        }
     }
 
     func refreshSources() async {
@@ -144,7 +138,9 @@ final class AppState {
         guard phase == .idle else { return }
         if project == nil {
             do {
-                project = try store.create(name: Self.newProjectName())
+                var created = try store.create(name: Self.newProjectName())
+                created.style = VideoStyle.lastUsed
+                project = created
             } catch {
                 message = "Cannot create project: \(error.localizedDescription)"
                 return
@@ -174,7 +170,8 @@ final class AppState {
     }
 
     /// Discards the clip being recorded (and pauses), or else the most recent
-    /// finished clip. Deletes the file and the project entry.
+    /// take: every editor entry of the last recorded file (a split take has
+    /// several), and the file.
     func discardLast() {
         guard var project else { return }
         if phase == .recording, let id = recordingClipID {
@@ -186,7 +183,8 @@ final class AppState {
         } else if let clip = project.clips.last(where: { !$0.isDeleted }) {
             // A clip still being finished is deleted when its file completes.
             if clip.status == .complete { try? FileManager.default.removeItem(at: store.clipURL(clip, in: project)) }
-            project.clips.removeAll { $0.id == clip.id }
+            project.clips.removeAll { $0.fileName == clip.fileName }
+            onTakeDiscarded?(clip.fileName)
         }
         self.project = project
         save()
@@ -196,6 +194,22 @@ final class AppState {
     func newProject() {
         guard phase == .idle else { return }
         project = nil
+    }
+
+    /// Changes the project (an edit) and saves it.
+    func updateProject(_ change: (inout Project) -> Void) {
+        guard var project else { return }
+        change(&project)
+        self.project = project
+        save()
+    }
+
+    /// Deletes the project folder with all its clips (after a successful
+    /// export) and starts over with no project.
+    func deleteProject() throws {
+        guard let project, phase == .idle else { return }
+        try store.delete(project)
+        self.project = nil
     }
 
     private func startClip() {
@@ -272,6 +286,7 @@ final class AppState {
     private func save() {
         guard let project else { return }
         do { try store.save(project) } catch { message = "Cannot save project: \(error.localizedDescription)" }
+        onProjectSaved?()
     }
 
     // MARK: Display

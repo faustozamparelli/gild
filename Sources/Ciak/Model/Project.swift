@@ -37,12 +37,39 @@ enum TrackRole: String, Codable, CaseIterable {
     var isAudio: Bool { self == .systemAudio || self == .microphone }
 }
 
-/// How the editor shows a clip. `nil` on a clip means "the default for its mode".
-enum ClipLayout: String, Codable, CaseIterable {
+/// How the editor shows a clip. `nil` on a clip means "the project's default".
+enum ClipLayout: String, Codable, CaseIterable, Identifiable {
     case face            // camera full frame
     case screen          // screen full frame
     case screenWithFace  // screen with the camera in a corner
     case sideBySide      // screen and camera next to each other
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .face: "Face"
+        case .screen: "Screen"
+        case .screenWithFace: "Screen + face"
+        case .sideBySide: "Side by side"
+        }
+    }
+
+    /// The layout actually shown for a clip with these sources: a layout that
+    /// needs a source the clip did not record falls back to what it has.
+    func resolved(hasScreen: Bool, hasCamera: Bool) -> ClipLayout {
+        if !hasScreen { return .face }
+        if !hasCamera { return .screen }
+        return self
+    }
+}
+
+/// A stretch of a clip, in seconds of the clip's own timeline (0 = first frame of the file).
+struct ClipRange: Codable, Hashable {
+    var start: Double
+    var end: Double
+
+    var duration: Double { end - start }
 }
 
 /// A stretch of a clip played at another speed. Times are seconds in the
@@ -53,6 +80,12 @@ struct SpeedRegion: Codable, Hashable {
     var rate: Double
 }
 
+/// One entry of the edited video. Several entries can share one recorded file
+/// (a split makes two entries with the same `fileName` and different trims),
+/// so a file is deleted only when no entry uses it.
+///
+/// The part of the file an entry plays is `trimIn..<trimOut` minus `cuts`,
+/// played at `speed`. All times are seconds in the file's own timeline.
 struct Clip: Codable, Identifiable, Hashable {
     enum Status: String, Codable {
         case recording  // file is being written (or the app crashed while writing it)
@@ -74,10 +107,62 @@ struct Clip: Codable, Identifiable, Hashable {
     var trimIn: Double = 0
     /// `nil` means the end of the clip.
     var trimOut: Double?
+    /// Not used by the editor yet (whole-clip `speed` instead); kept for the file format.
     var speedRegions: [SpeedRegion] = []
     var layoutOverride: ClipLayout?
     /// Soft delete from the editor; the file stays until the project is deleted.
     var isDeleted = false
+    /// Removed stretches (from the transcript or the editor), unsorted, may overlap.
+    var cuts: [ClipRange] = []
+    /// Playback rate of the whole clip (1 = normal; audio keeps its pitch).
+    var speed: Double = 1
+
+    var hasScreen: Bool { tracks.contains(.screen) }
+    var hasCamera: Bool { tracks.contains(.camera) }
+
+    /// End of the played part of the file.
+    var playEnd: Double { min(trimOut ?? duration, duration) }
+
+    /// Shortest piece worth keeping (about one frame): shorter leftovers of
+    /// cuts are dropped.
+    static let minimumPiece = 1.0 / 30
+
+    /// The parts of the file that play, in order: `trimIn..<playEnd` minus the cuts.
+    var keptRanges: [ClipRange] {
+        var pieces: [ClipRange] = []
+        var cursor = trimIn
+        for cut in cuts.sorted(by: { $0.start < $1.start }) where cut.end > cursor {
+            if cut.start >= playEnd { break }
+            if cut.start > cursor { pieces.append(ClipRange(start: cursor, end: cut.start)) }
+            cursor = max(cursor, cut.end)
+        }
+        if playEnd > cursor { pieces.append(ClipRange(start: cursor, end: playEnd)) }
+        return pieces.filter { $0.duration >= Self.minimumPiece }
+    }
+
+    /// Seconds this entry lasts in the edited video.
+    var editedDuration: Double { keptRanges.reduce(0) { $0 + $1.duration } / speed }
+
+    /// The file time shown `offset` seconds into this entry (edited time).
+    func sourceTime(atEditedOffset offset: Double) -> Double {
+        var remaining = max(0, offset) * speed
+        let ranges = keptRanges
+        for range in ranges {
+            if remaining <= range.duration { return range.start + remaining }
+            remaining -= range.duration
+        }
+        return ranges.last?.end ?? trimIn
+    }
+
+    /// Edited offset of file time `time` (the start of the next kept part if `time` was cut).
+    func editedOffset(ofSourceTime time: Double) -> Double {
+        var offset = 0.0
+        for range in keptRanges {
+            if time < range.end { return (offset + max(0, time - range.start)) / speed }
+            offset += range.duration
+        }
+        return offset / speed
+    }
 }
 
 struct Project: Codable, Identifiable {
@@ -98,7 +183,52 @@ struct Project: Codable, Identifiable {
     /// never comes back.
     var nextClipNumber = 1
     var clips: [Clip] = []
+    /// Look of the edited video (background, padding, camera bubble, audio levels).
+    var style = VideoStyle()
 
     var completeClips: [Clip] { clips.filter { $0.status == .complete && !$0.isDeleted } }
     var recordedDuration: Double { completeClips.reduce(0) { $0 + $1.duration } }
+    /// Clips that make up the edited video, in order.
+    var editedClips: [Clip] { completeClips.filter { $0.editedDuration > 0 } }
+    var editedDuration: Double { editedClips.reduce(0) { $0 + $1.editedDuration } }
+
+    /// Whether any entry still uses `fileName`.
+    func uses(_ fileName: String) -> Bool { clips.contains { $0.fileName == fileName } }
+}
+
+// Decoding with defaults, so project.json files written before a field
+// existed still load (the synthesized decoder would require every key).
+extension Clip {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        fileName = try c.decode(String.self, forKey: .fileName)
+        mode = try c.decode(RecordingMode.self, forKey: .mode)
+        tracks = try c.decode([TrackRole].self, forKey: .tracks)
+        status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .complete
+        duration = try c.decodeIfPresent(Double.self, forKey: .duration) ?? 0
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        trimIn = try c.decodeIfPresent(Double.self, forKey: .trimIn) ?? 0
+        trimOut = try c.decodeIfPresent(Double.self, forKey: .trimOut)
+        speedRegions = try c.decodeIfPresent([SpeedRegion].self, forKey: .speedRegions) ?? []
+        layoutOverride = try c.decodeIfPresent(ClipLayout.self, forKey: .layoutOverride)
+        isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
+        cuts = try c.decodeIfPresent([ClipRange].self, forKey: .cuts) ?? []
+        speed = try c.decodeIfPresent(Double.self, forKey: .speed) ?? 1
+    }
+}
+
+extension Project {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        formatVersion = try c.decodeIfPresent(Int.self, forKey: .formatVersion) ?? 1
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Recording"
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? Date()
+        status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .recorded
+        nextClipNumber = try c.decodeIfPresent(Int.self, forKey: .nextClipNumber) ?? 1
+        clips = try c.decodeIfPresent([Clip].self, forKey: .clips) ?? []
+        style = try c.decodeIfPresent(VideoStyle.self, forKey: .style) ?? VideoStyle()
+    }
 }
