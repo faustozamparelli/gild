@@ -68,8 +68,9 @@ end together.
 
 Edits never touch the movies. Each entry of `clips` plays `trimIn..trimOut` of
 its file minus the ranges in `cuts` (seconds of the file), at `speed`, with an
-optional `layoutOverride`; a split makes two entries of the same file, so a
-file is deleted only with its last entry (or with the project). The project's
+optional `layoutOverride`; a split makes two entries of the same file.
+Deleting an entry in the editor keeps its file (so it can be undone); files go
+with Discard last (the whole last take) or with the project after export. The project's
 `style` holds the look. Fields added later decode with defaults, so older
 `project.json` files still open.
 
