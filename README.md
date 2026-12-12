@@ -35,9 +35,26 @@ microphone, skipping sources its mode does not record); each track also carries
 its role as its track name. All tracks share the host clock, so they start and
 end together.
 
+## Transcripts
+
+Each finished clip is transcribed in the background (Parakeet TDT 0.6B v3
+through FluidAudio, on device, Italian and English) from its microphone track.
+The result goes to `transcripts/<clip name>.json` in the project folder: words
+with clip-time start/end and confidence, the full text, a guessed language and
+a loudness envelope used to tell real silences from noisy gaps. The model is
+read from `~/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3`
+(shared with other FluidAudio apps); if it is missing, the transcript panel
+offers to download it (~600 MB), never automatically.
+
+Check: `open -n build/Ciak.app --args --selftest-transcript=<audio file>`
+transcribes the audio as a test clip and writes
+`~/Library/Application Support/Ciak/selftest-transcript.log`; add
+`--transcript-debug` to see the panel instead of quitting.
+
 ## Layout
 
 - `Sources/Ciak/App` app entry, recorder state, self-test
 - `Sources/Ciak/Model` project and clip model, persistence
 - `Sources/Ciak/Capture` capture sources and the recording engine
 - `Sources/Ciak/UI` recorder window
+- `Sources/Ciak/Transcript` transcription, silence/filler analysis, transcript panel
