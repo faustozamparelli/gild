@@ -302,7 +302,10 @@ final class WatermarkLicense {
             || lowerError.contains("exceeded")
         let shouldFallbackToValidate = (activateCode == 403 || activateCode == 422)
             && !isSeatLimit
-            && (lowerError.contains("does not require activation") || lowerError.contains("not enabled"))
+            && (lowerError.contains("does not require activation")
+                || lowerError.contains("does not support activation")
+                || lowerError.contains("/validate")
+                || lowerError.contains("not enabled"))
 
         if shouldFallbackToValidate {
             var validateBody: [String: Any] = [
