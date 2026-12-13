@@ -30,6 +30,8 @@ struct ClipAudio {
             throw TranscriptError.noAudio
         }
 
+        let duration = (try? await track.load(.timeRange).duration.seconds) ?? 0
+
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -46,11 +48,14 @@ struct ClipAudio {
         guard reader.startReading() else { throw reader.error ?? TranscriptError.noAudio }
 
         var samples: [Float] = []
+        samples.reserveCapacity(Int(max(0, duration.isFinite ? duration : 0) * sampleRate) + 16_000)
         while let buffer = output.copyNextSampleBuffer() {
             if samples.isEmpty {
                 // Leading offset of the track inside the movie, as silence.
                 let start = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
-                if start.isFinite, start > 0, start < 10 { samples = [Float](repeating: 0, count: Int(start * sampleRate)) }
+                if start.isFinite, start > 0, start < 10 {
+                    samples.append(contentsOf: repeatElement(0, count: Int(start * sampleRate)))
+                }
             }
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size

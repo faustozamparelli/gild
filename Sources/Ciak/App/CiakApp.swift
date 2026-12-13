@@ -4,12 +4,22 @@ import SwiftUI
 @main
 struct CiakApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
-    @ViewState private var editor = Editor(state: AppState())
+    @ViewState private var editor: Editor
+
+    init() {
+        // Must run before AppState/Editor read their settings.
+        LegacyDefaults.migrate()
+        // Load the license (and its Keychain migration) now, so exports and
+        // the watermark see it before the Inspector is ever opened.
+        _ = WatermarkLicense.shared
+        _editor = ViewState(wrappedValue: Editor(state: AppState()))
+    }
 
     var body: some Scene {
         Window("Gild", id: "main") {
             MainView(editor: editor)
                 .task {
+                    delegate.attach(editor: editor)
                     await editor.state.start()
                     editor.projectChanged()
                     await SelfTest.runFromArguments(editor: editor)
@@ -21,10 +31,82 @@ struct CiakApp: App {
         // Always open the window at launch; never restore it closed.
         .defaultLaunchBehavior(.presented)
         .restorationBehavior(.disabled)
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("New Project") {
+                    editor.state.createNewProject()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled((editor.state.phase != .idle && editor.state.phase != .paused) || editor.exportProgress != nil)
+
+                Button("Export MP4…") {
+                    editor.export()
+                }
+                .keyboardShortcut("e", modifiers: .command)
+                .disabled(!editor.canExport)
+            }
+
+            CommandGroup(replacing: .undoRedo) {
+                Button("Undo") {
+                    if NSApp.keyWindow?.firstResponder is NSText {
+                        NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+                    } else if editor.canEdit && editor.canUndo {
+                        editor.undo()
+                    }
+                }
+                .keyboardShortcut("z", modifiers: .command)
+
+                Button("Redo") {
+                    if NSApp.keyWindow?.firstResponder is NSText {
+                        NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+                    } else if editor.canEdit && editor.canRedo {
+                        editor.redo()
+                    }
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+            }
+
+            CommandGroup(after: .toolbar) {
+                Button("Toggle Transcript") {
+                    editor.toggleTranscript()
+                }
+
+                Button("Toggle Captions") {
+                    editor.editStyle { $0.captionsEnabled.toggle() }
+                }
+                .disabled(!editor.canEdit)
+            }
+
+            CommandMenu("Recording") {
+                Button("Record / Stop") {
+                    MenuBarController.toggleRecording(editor: editor)
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(!MenuBarController.canToggleRecording(editor: editor))
+
+                Button("Discard Last") {
+                    MenuBarController.discardLast(editor: editor)
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(!MenuBarController.canDiscardLast(editor: editor))
+            }
+        }
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var editor: Editor?
+    var menuBar: MenuBarController?
+    private var isTerminating = false
+
+    func attach(editor: Editor) {
+        self.editor = editor
+        if menuBar == nil {
+            menuBar = MenuBarController(editor: editor)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
         if args.contains("--appearance=light") {
@@ -34,5 +116,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        editor?.flushPendingSave()
+        menuBar?.teardown()
+
+        guard !MenuBarController.isSelfTestRun, let editor else {
+            return .terminateNow
+        }
+        guard !isTerminating else { return .terminateLater }
+        isTerminating = true
+
+        let wasExporting = editor.exportProgress != nil
+        if wasExporting {
+            editor.cancelExport(resumeCapture: false)
+        }
+
+        let state = editor.state
+        let needsFinish = state.phase == .recording || state.finishingCount > 0
+        if state.phase == .recording || state.phase == .paused {
+            state.stop()
+        }
+
+        Task { @MainActor in
+            if wasExporting {
+                await editor.waitForExportCleanup()
+            }
+            if needsFinish {
+                let deadline = ContinuousClock.now + .seconds(4)
+                while state.finishingCount > 0 && ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                editor.flushPendingSave()
+            }
+            await state.engine.shutdown()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+/// Copies settings saved under the app's former bundle ID (`dev.ciak.Ciak`)
+/// once, so the rename to `com.faustozamparelli.gild` keeps the projects
+/// folder, last style and capture options. The old domain is left in place.
+enum LegacyDefaults {
+    private static let legacyDomain = "dev.ciak.Ciak"
+    private static let doneKey = "gild.migratedLegacyDefaults"
+
+    static func migrate() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: doneKey) else { return }
+        defer { defaults.set(true, forKey: doneKey) }
+        guard Bundle.main.bundleIdentifier != legacyDomain,
+              let legacy = UserDefaults(suiteName: legacyDomain)?.persistentDomain(forName: legacyDomain)
+        else { return }
+        for (key, value) in legacy where key.hasPrefix("ciak.") || key == "lastStyle" {
+            defaults.set(value, forKey: key)
+        }
+    }
 }

@@ -82,27 +82,50 @@ enum CaptureSources {
     }
 
     private static func rank(_ device: AVCaptureDevice) -> Int {
-        if device.localizedName == "MacBook Air Camera" { return 0 }
-        if device.deviceType == .builtInWideAngleCamera { return 1 }
-        return 2
+        if device.deviceType == .builtInWideAngleCamera { return 0 }
+        return 1
     }
 
     static func defaultMicrophone() -> AVCaptureDevice? {
         AVCaptureDevice.default(for: .audio)
     }
 
-    static func shareableContent() async throws -> SCShareableContent {
-        try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    /// Available audio inputs: system default first, then built-in, then others.
+    static func microphones() -> [AVCaptureDevice] {
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone, .external],
+            mediaType: .audio, position: .unspecified)
+        let defaultID = AVCaptureDevice.default(for: .audio)?.uniqueID
+        return session.devices.sorted { a, b in
+            let ra = micRank(a, defaultID: defaultID)
+            let rb = micRank(b, defaultID: defaultID)
+            if ra != rb { return ra < rb }
+            return a.localizedName.localizedCaseInsensitiveCompare(b.localizedName) == .orderedAscending
+        }
     }
 
-    /// Displays first, then normal app windows (not Ciak's own).
+    private static func micRank(_ device: AVCaptureDevice, defaultID: String?) -> Int {
+        if let defaultID, device.uniqueID == defaultID { return 0 }
+        if device.deviceType == .microphone { return 1 }
+        return 2
+    }
+
+    static func shareableContent() async throws -> SCShareableContent {
+        // Include off-screen and desktop-layer system apps (Dock/⌘Tab, Control Center,
+        // Notifications, Spotlight) so `SCContentFilter(display:excludingApplications:)`
+        // reliably excludes their transient overlays when toggled off.
+        try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+    }
+
+    /// Displays first, then normal on-screen app windows (not Ciak's own).
     static func screenChoices(in content: SCShareableContent) -> [ScreenChoice] {
         let displays = content.displays.enumerated().map { index, display in
             ScreenChoice(id: "display-\(display.displayID)", title: "Display \(index + 1) (\(display.width)x\(display.height))")
         }
         let windows = content.windows
             .filter { window in
-                window.windowLayer == 0 && window.frame.width >= 200 && window.frame.height >= 150
+                window.isOnScreen && window.windowLayer == 0
+                    && window.frame.width >= 200 && window.frame.height >= 150
                     && window.owningApplication?.bundleIdentifier != Bundle.main.bundleIdentifier
                     && !(window.owningApplication?.applicationName ?? "").isEmpty
             }
@@ -120,7 +143,13 @@ enum CaptureSources {
                        options: ScreenCaptureOptions = ScreenCaptureOptions()) -> SCContentFilter? {
         if let display = content.displays.first(where: { "display-\($0.displayID)" == id }) {
             let excludedIDs = options.excludedBundleIdentifiers
-            let excludedApps = content.applications.filter { excludedIDs.contains($0.bundleIdentifier) }
+            let excludedApps = content.applications.filter { app in
+                let bid = app.bundleIdentifier
+                if excludedIDs.contains(bid) { return true }
+                if !options.showDockAndSwitcher && bid.hasPrefix("com.apple.dock.") { return true }
+                if !options.showMenuBar && bid == "com.apple.SystemUIServer" { return true }
+                return false
+            }
             let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
             filter.includeMenuBar = options.showMenuBar
             return filter
@@ -139,13 +168,14 @@ enum CaptureSources {
         guard !options.showMenuBar,
               let display = content.displays.first(where: { "display-\($0.displayID)" == id })
         else { return 0 }
-        let screen = NSScreen.screens.first { screen in
+        guard let screen = NSScreen.screens.first(where: { screen in
             (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
+        }) else {
+            return ceil(NSStatusBar.system.thickness)
         }
-        let visibleTopGap = screen.map { max(0, $0.frame.maxY - $0.visibleFrame.maxY) } ?? 0
-        let notchTop = screen?.safeAreaInsets.top ?? 0
-        let standardBar = NSStatusBar.system.thickness
-        return ceil(max(visibleTopGap, notchTop, standardBar))
+        let visibleTopGap = max(0, screen.frame.maxY - screen.visibleFrame.maxY)
+        let notchTop = screen.safeAreaInsets.top
+        return ceil(max(visibleTopGap, notchTop))
     }
 
     /// Global Quartz rect (top-left origin, points) of the captured display

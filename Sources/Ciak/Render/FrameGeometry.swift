@@ -21,7 +21,10 @@ struct FrameGeometry: Hashable {
         self.cameraOnTop = layout.cameraOnTop
         let k = canvas.height / 1080
         let bounds = CGRect(origin: .zero, size: canvas)
-        let inner = bounds.insetBy(dx: style.padding * k, dy: style.padding * k)
+        let maxPad = max(0, min(canvas.width - 64, canvas.height - 64) / 2)
+        let pad = min(max(0, style.padding * k), maxPad)
+        let inner = bounds.insetBy(dx: pad, dy: pad)
+        let gap = (24 * k).rounded()
         let radius = style.cornerRadius * k
         shadow = style.shadow
         let screen = screenSize ?? CGSize(width: 16, height: 9)
@@ -51,30 +54,34 @@ struct FrameGeometry: Hashable {
             let w = (h * 16 / 9).rounded()
             cameraRect = Self.cornerRect(size: CGSize(width: w, height: h), corner: style.bubbleCorner, canvas: canvas, margin: 36 * k)
             cameraRadius = 16 * k
-        case .sideBySide, .sideBySideReversed:
+        case .sideBySide:
             let (leftScreen, leftCamera) = Self.sideBySideRects(
-                screen: screen, inner: inner, cameraRatio: 0.3, gap: 24 * k,
-                cameraFirst: layout == .sideBySideReversed
+                screen: screen, inner: inner, cameraRatio: 0.3, gap: gap,
+                cameraFirst: style.swapSides
             )
             screenRect = leftScreen
             cameraRect = leftCamera
             screenRadius = radius
             cameraRadius = radius
         case .splitFiftyFifty:
-            let gap = 24 * k
             let halfWidth = ((inner.width - gap) / 2).rounded()
             let fitted = Self.fit(screen, in: CGRect(origin: .zero, size: CGSize(width: halfWidth, height: inner.height)))
             let total = fitted.width + gap + halfWidth
             let x0 = (inner.midX - total / 2).rounded()
             let y0 = (inner.midY - fitted.height / 2).rounded()
-            screenRect = CGRect(x: x0, y: y0, width: fitted.width, height: fitted.height)
-            cameraRect = CGRect(x: x0 + fitted.width + gap, y: y0, width: halfWidth, height: fitted.height)
+            if style.swapSides {
+                cameraRect = CGRect(x: x0, y: y0, width: halfWidth, height: fitted.height)
+                screenRect = CGRect(x: x0 + halfWidth + gap, y: y0, width: fitted.width, height: fitted.height)
+            } else {
+                screenRect = CGRect(x: x0, y: y0, width: fitted.width, height: fitted.height)
+                cameraRect = CGRect(x: x0 + fitted.width + gap, y: y0, width: halfWidth, height: fitted.height)
+            }
             screenRadius = radius
             cameraRadius = radius
         case .faceWithScreen:
             cameraRect = bounds
             showsBackground = false
-            let targetHeight = (max(0.24, style.bubbleSize) * canvas.height).rounded()
+            let targetHeight = (style.bubbleSize * canvas.height).rounded()
             let aspect = screen.width / max(screen.height, 1)
             let maxWidth = (0.45 * canvas.width).rounded()
             var w = (targetHeight * aspect).rounded()
@@ -116,7 +123,9 @@ struct FrameGeometry: Hashable {
 
     /// `size` scaled to fit inside `rect`, centered, on whole pixels.
     static func fit(_ size: CGSize, in rect: CGRect) -> CGRect {
-        let scale = min(rect.width / max(size.width, 1), rect.height / max(size.height, 1))
+        let availW = max(0, rect.width)
+        let availH = max(0, rect.height)
+        let scale = min(availW / max(size.width, 1), availH / max(size.height, 1))
         let w = (size.width * scale).rounded()
         let h = (size.height * scale).rounded()
         return CGRect(x: (rect.midX - w / 2).rounded(), y: (rect.midY - h / 2).rounded(), width: w, height: h)

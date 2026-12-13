@@ -44,10 +44,21 @@ enum ClipLayout: String, Codable, CaseIterable, Identifiable {
     case screen             // screen full frame
     case screenWithFace     // screen with circular camera in a corner
     case screenWithCard     // screen with 16:9 camera card in a corner
-    case sideBySide         // screen on the left, camera on the right
-    case sideBySideReversed // camera on the left, screen on the right
+    case sideBySide         // screen and camera next to each other (VideoStyle.swapSides puts the camera first)
     case splitFiftyFifty    // equal 50/50 split side by side
     case faceWithScreen     // full-frame camera with floating screen PiP
+
+    /// Raw value of the former camera-first side-by-side layout, now
+    /// `.sideBySide` with `VideoStyle.swapSides`.
+    static let legacySideBySideReversed = "sideBySideReversed"
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        guard let layout = ClipLayout(rawValue: raw == Self.legacySideBySideReversed ? "sideBySide" : raw) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unknown layout \(raw)"))
+        }
+        self = layout
+    }
 
     var id: String { rawValue }
 
@@ -59,11 +70,13 @@ enum ClipLayout: String, Codable, CaseIterable, Identifiable {
         case .screenWithFace: "Screen + face"
         case .screenWithCard: "Screen + card"
         case .sideBySide: "Side by side"
-        case .sideBySideReversed: "Face + screen"
         case .splitFiftyFifty: "Split 50/50"
         case .faceWithScreen: "Face + screen PiP"
         }
     }
+
+    /// Layouts whose two halves `VideoStyle.swapSides` can swap.
+    var supportsSwap: Bool { self == .sideBySide || self == .splitFiftyFifty }
 
     var usesScreen: Bool { self != .face && self != .faceFramed }
     var usesCamera: Bool { self != .screen }
@@ -151,7 +164,7 @@ struct Clip: Codable, Identifiable, Hashable {
     var keptRanges: [ClipRange] {
         var pieces: [ClipRange] = []
         var cursor = trimIn
-        for cut in cuts.sorted(by: { $0.start < $1.start }) where cut.end > cursor {
+        for cut in cuts.sorted(by: { $0.start < $1.start }) where cut.end > cut.start && cut.end > cursor {
             if cut.start >= playEnd { break }
             if cut.start > cursor { pieces.append(ClipRange(start: cursor, end: cut.start)) }
             cursor = max(cursor, cut.end)
@@ -210,7 +223,14 @@ struct Project: Codable, Identifiable {
     var style = VideoStyle()
 
     var completeClips: [Clip] { clips.filter { $0.status == .complete && !$0.isDeleted } }
-    var recordedDuration: Double { completeClips.reduce(0) { $0 + $1.duration } }
+    var recordedDuration: Double {
+        var seen: Set<String> = []
+        var total = 0.0
+        for clip in completeClips where seen.insert(clip.fileName).inserted {
+            total += clip.duration
+        }
+        return total
+    }
     /// Clips that make up the edited video, in order.
     var editedClips: [Clip] { completeClips.filter { $0.editedDuration > 0 } }
     var editedDuration: Double { editedClips.reduce(0) { $0 + $1.editedDuration } }
@@ -226,19 +246,35 @@ extension Clip {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         fileName = try c.decode(String.self, forKey: .fileName)
-        mode = try c.decode(RecordingMode.self, forKey: .mode)
-        tracks = try c.decode([TrackRole].self, forKey: .tracks)
-        status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .complete
-        duration = try c.decodeIfPresent(Double.self, forKey: .duration) ?? 0
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        trimIn = try c.decodeIfPresent(Double.self, forKey: .trimIn) ?? 0
-        trimOut = try c.decodeIfPresent(Double.self, forKey: .trimOut)
-        speedRegions = try c.decodeIfPresent([SpeedRegion].self, forKey: .speedRegions) ?? []
-        layoutOverride = try c.decodeIfPresent(ClipLayout.self, forKey: .layoutOverride)
-        autoZoomOverride = try c.decodeIfPresent(Bool.self, forKey: .autoZoomOverride)
-        isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
-        cuts = try c.decodeIfPresent([ClipRange].self, forKey: .cuts) ?? []
-        speed = try c.decodeIfPresent(Double.self, forKey: .speed) ?? 1
+        let decodedTracks = try c.decode([TrackRole].self, forKey: .tracks)
+        tracks = decodedTracks
+        if let decodedMode = try? c.decode(RecordingMode.self, forKey: .mode) {
+            mode = decodedMode
+        } else if decodedTracks.contains(.screen) && decodedTracks.contains(.camera) {
+            mode = .faceAndScreen
+        } else if decodedTracks.contains(.screen) {
+            mode = .screen
+        } else {
+            mode = .face
+        }
+        status = (try? c.decodeIfPresent(Status.self, forKey: .status)) ?? .complete
+        let rawDuration = (try? c.decodeIfPresent(Double.self, forKey: .duration)) ?? 0
+        duration = rawDuration.isFinite ? max(0, rawDuration) : 0
+        createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
+        let rawTrimIn = (try? c.decodeIfPresent(Double.self, forKey: .trimIn)) ?? 0
+        trimIn = rawTrimIn.isFinite ? max(0, rawTrimIn) : 0
+        if let rawTrimOut = try? c.decodeIfPresent(Double.self, forKey: .trimOut), rawTrimOut.isFinite {
+            trimOut = max(0, rawTrimOut)
+        } else {
+            trimOut = nil
+        }
+        speedRegions = (try? c.decodeIfPresent([SpeedRegion].self, forKey: .speedRegions)) ?? []
+        layoutOverride = (try? c.decodeIfPresent(ClipLayout.self, forKey: .layoutOverride)) ?? nil
+        autoZoomOverride = (try? c.decodeIfPresent(Bool.self, forKey: .autoZoomOverride)) ?? nil
+        isDeleted = (try? c.decodeIfPresent(Bool.self, forKey: .isDeleted)) ?? false
+        cuts = (try? c.decodeIfPresent([ClipRange].self, forKey: .cuts)) ?? []
+        let rawSpeed = (try? c.decodeIfPresent(Double.self, forKey: .speed)) ?? 1
+        speed = rawSpeed.isFinite ? min(max(rawSpeed, 0.25), 4.0) : 1
     }
 }
 

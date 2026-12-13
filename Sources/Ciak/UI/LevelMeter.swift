@@ -9,13 +9,21 @@ struct LevelMeter: NSViewRepresentable {
 
     func makeNSView(context: Context) -> MeterView {
         let view = MeterView()
+        view.state = state
         state.onMicLevel = { [weak view] level in view?.show(level) }
         return view
     }
 
     func updateNSView(_ view: MeterView, context: Context) {}
 
+    static func dismantleNSView(_ view: MeterView, coordinator: ()) {
+        MainActor.assumeIsolated {
+            view.state?.onMicLevel = nil
+        }
+    }
+
     final class MeterView: NSView {
+        weak var state: AppState?
         private let fill = CALayer()
         private var lastLevel = AudioLevel()
 

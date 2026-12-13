@@ -98,7 +98,7 @@ final class CursorRecorder {
     }
 
     func finish() {
-        queue.sync {
+        queue.async { [self] in
             guard !stopped else { return }
             stopped = true
             timer?.cancel()

@@ -1,3 +1,5 @@
+import AppKit
+import AVFoundation
 import SwiftUI
 
 /// The single window: recording controls on top, the preview in the middle,
@@ -31,7 +33,7 @@ struct MainView: View {
         .background(WindowChromeConfigurator(colorScheme: colorScheme))
         .ignoresSafeArea(.container, edges: .top)
         .onAppear { editor.installKeyboardShortcuts() }
-        .onChange(of: TranscriptionService.shared.transcripts.count) { _, _ in
+        .onChange(of: TranscriptionService.shared.revision) { _, _ in
             editor.refreshCaptionsIfNeeded()
         }
     }
@@ -44,8 +46,10 @@ private struct TopBar: View {
     @Bindable var state: AppState
     let theme: Theme
 
+    @ViewState private var showsProjects = false
     @ViewState private var showsCaptureOptions = false
     @ViewState private var showsShortcuts = false
+    private var systemEffects: SystemCaptureEffects { .shared }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -65,8 +69,22 @@ private struct TopBar: View {
     }
 
     private var sources: some View {
-        let locked = state.phase == .recording || state.phase == .starting
+        let locked = state.phase == .recording || state.phase == .starting || editor.exportProgress != nil
+        let projectsLocked = (state.phase != .idle && state.phase != .paused) || editor.exportProgress != nil
         return HStack(spacing: 8) {
+            Button {
+                showsProjects.toggle()
+            } label: {
+                Image(systemName: "folder")
+                    .frame(width: 24, height: 22)
+            }
+            .buttonStyle(.bordered)
+            .disabled(projectsLocked)
+            .help(state.project.map { "Projects — \($0.name)" } ?? "Projects")
+            .popover(isPresented: $showsProjects, arrowEdge: .bottom) {
+                ProjectsPopover(state: state, theme: theme, isPresented: $showsProjects)
+            }
+
             Picker("Mode", selection: $state.mode) {
                 ForEach(RecordingMode.allCases) { Text($0.title).tag($0) }
             }
@@ -81,11 +99,13 @@ private struct TopBar: View {
                 } label: {
                     Image(systemName: "display")
                 }
-                .frame(maxWidth: 175)
+                .frame(maxWidth: 165)
                 .disabled(locked)
                 .help("Screen or window to record")
 
-                let customized = state.isCapturingDisplay && state.captureOptions.hasCustomVisibility
+                let customized = state.isCapturingDisplay
+                    ? state.captureOptions.hasCustomVisibility
+                    : !state.captureOptions.showCursor
                 Button {
                     showsCaptureOptions.toggle()
                 } label: {
@@ -95,8 +115,8 @@ private struct TopBar: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(customized ? .accentColor : nil)
-                .disabled(!state.isCapturingDisplay)
-                .help(state.isCapturingDisplay ? "Display capture visibility (menu bar, Dock, ⌘Tab, notifications)" : "Capture visibility applies to display recordings")
+                .disabled(locked)
+                .help("Capture visibility (menu bar, Dock, notifications, cursor)")
                 .popover(isPresented: $showsCaptureOptions, arrowEdge: .bottom) {
                     CaptureOptionsPopover(state: state)
                 }
@@ -108,13 +128,48 @@ private struct TopBar: View {
                 } label: {
                     Image(systemName: "video")
                 }
-                .frame(maxWidth: 190)
+                .frame(maxWidth: 155)
                 .disabled(locked)
                 .help("Camera")
+
+                Button {
+                    AVCaptureDevice.showSystemUserInterface(.videoEffects)
+                } label: {
+                    Image(systemName: "person.and.background.dotted")
+                        .foregroundStyle(systemEffects.hasVideoEffect ? Color.accentColor : Color.primary)
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.bordered)
+                .tint(systemEffects.hasVideoEffect ? .accentColor : nil)
+                .disabled(state.selectedCameraID == nil)
+                .help(systemEffects.videoEffectsHelp)
             }
 
+            Picker(selection: $state.selectedMicrophoneID) {
+                ForEach(state.microphones, id: \.uniqueID) { Text($0.localizedName).tag(Optional($0.uniqueID)) }
+            } label: {
+                Image(systemName: "mic")
+            }
+            .frame(maxWidth: 135)
+            .disabled(locked)
+            .help("Microphone")
+
             Button {
-                Task { await state.refreshSources() }
+                AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+            } label: {
+                Image(systemName: "waveform")
+                    .foregroundStyle(systemEffects.hasCustomMicMode ? Color.accentColor : Color.primary)
+                    .frame(width: 24, height: 22)
+            }
+            .buttonStyle(.bordered)
+            .tint(systemEffects.hasCustomMicMode ? .accentColor : nil)
+            .help(systemEffects.micModeHelp)
+
+            Button {
+                Task {
+                    await state.refreshSources()
+                    await state.applySources()
+                }
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .frame(width: 22, height: 22)
@@ -122,11 +177,12 @@ private struct TopBar: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .disabled(locked)
-            .help("Refresh screens, windows and cameras")
+            .help("Refresh screens, windows, cameras and microphones")
         }
-        .onChange(of: state.mode) { Task { await state.applySources() } }
-        .onChange(of: state.selectedScreenID) { Task { await state.applySources() } }
-        .onChange(of: state.selectedCameraID) { Task { await state.applySources() } }
+        .onChange(of: state.mode) { if state.phase != .starting { Task { await state.applySources() } } }
+        .onChange(of: state.selectedScreenID) { if state.phase != .starting { Task { await state.applySources() } } }
+        .onChange(of: state.selectedCameraID) { if state.phase != .starting { Task { await state.applySources() } } }
+        .onChange(of: state.selectedMicrophoneID) { if state.phase != .starting { Task { await state.applySources() } } }
     }
 
     @ViewBuilder private var recordButtons: some View {
@@ -136,7 +192,6 @@ private struct TopBar: View {
                 Button { state.record() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
                     .disabled(!state.canRecord || editor.exportProgress != nil)
-                    .keyboardShortcut("r", modifiers: [.command, .shift])
             case .recording:
                 Button { state.stop() } label: {
                     Label("Stop", systemImage: "stop.fill")
@@ -144,33 +199,43 @@ private struct TopBar: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.yellow)
-                .keyboardShortcut("r", modifiers: [.command, .shift])
             case .paused:
                 Button { state.resume() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
-                    .disabled(editor.exportProgress != nil)
-                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(!state.isCaptureReady || editor.exportProgress != nil)
             }
-            Button { state.discardLast() } label: { Label("Discard last", systemImage: "arrow.uturn.backward") }
+            Button { state.discardLast() } label: { Label("Discard last", systemImage: "trash") }
                 .disabled(!state.canDiscard || editor.exportProgress != nil)
-                .help("Delete the clip being recorded, or the last recorded clip")
+                .help("Discard the clip being recorded, or the last recorded take (⌘⇧D)")
         }
     }
 
     private var exportButton: some View {
-        Button { editor.export() } label: {
-            if let progress = editor.exportProgress {
-                HStack(spacing: 6) {
-                    ProgressView(value: progress).frame(width: 56)
-                    Text("\(Int(progress * 100))%").monospacedDigit()
+        HStack(spacing: 6) {
+            Button { editor.export() } label: {
+                if let progress = editor.exportProgress {
+                    HStack(spacing: 6) {
+                        ProgressView(value: progress).frame(width: 56)
+                        Text("\(Int(progress * 100))%").monospacedDigit()
+                    }
+                } else {
+                    Label("Export", systemImage: "square.and.arrow.up")
                 }
-            } else {
-                Label("Export", systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!editor.canExport)
+            .help(editor.keepClipsAfterExport
+                ? "Save the finished video as MP4"
+                : "Save the finished video as MP4; the recorded clips are then deleted")
+
+            if editor.exportProgress != nil {
+                Button("Cancel") {
+                    editor.cancelExport()
+                }
+                .buttonStyle(.bordered)
+                .help("Cancel export")
             }
         }
-        .buttonStyle(.borderedProminent)
-        .disabled(!editor.canExport)
-        .help("Save the finished video as MP4; the recorded clips are then deleted")
     }
 
     private var shortcutsButton: some View {
@@ -190,32 +255,285 @@ private struct TopBar: View {
     }
 }
 
+private struct ProjectsPopover: View {
+    let state: AppState
+    let theme: Theme
+    @Binding var isPresented: Bool
+
+    @ViewState private var projects: [Project] = []
+    @ViewState private var hoveredID: UUID?
+    @ViewState private var renamingID: UUID?
+    @ViewState private var renameText = ""
+    @ViewState private var confirmingDeleteID: UUID?
+    @FocusState private var isRenameFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Projects")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    if state.createNewProject() != nil {
+                        projects = state.availableProjects()
+                    }
+                } label: {
+                    Label("New Project", systemImage: "plus")
+                }
+                .controlSize(.small)
+            }
+
+            if projects.isEmpty {
+                Text("No saved projects yet. Click New Project or Record to start one.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 12)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 4) {
+                        ForEach(projects) { project in
+                            projectRow(project)
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+
+            Rectangle().fill(theme.divider).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("FOLDER")
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(0.6)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if state.hasCustomProjectsFolder {
+                        Button("Reset") {
+                            state.resetProjectsFolder()
+                            projects = state.availableProjects()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .help("Reset to default Application Support folder")
+                    }
+                    Button("Change…") {
+                        isPresented = false
+                        DispatchQueue.main.async {
+                            state.chooseProjectsFolder()
+                        }
+                    }
+                    .controlSize(.mini)
+                }
+
+                Button {
+                    state.revealProjectsFolder()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Text(state.store.displayPath)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 2)
+                        Image(systemName: "arrow.up.forward.square")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Open projects folder in Finder")
+            }
+        }
+        .padding(14)
+        .frame(width: 300)
+        .onAppear { projects = state.availableProjects() }
+        .onChange(of: state.project?.id) { _, _ in
+            projects = state.availableProjects()
+        }
+        .onChange(of: state.store.root) { _, _ in
+            projects = state.availableProjects()
+        }
+    }
+
+    private func projectRow(_ project: Project) -> some View {
+        let isActive = state.project?.id == project.id
+        let clipCount = project.editedClips.count
+        let hovered = hoveredID == project.id
+        let isRenaming = renamingID == project.id
+        let isConfirmingDelete = confirmingDeleteID == project.id
+
+        return HStack(spacing: 6) {
+            if isRenaming {
+                TextField("Project name", text: $renameText)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .focused($isRenameFocused)
+                    .onAppear { isRenameFocused = true }
+                    .onSubmit { commitRename(project.id) }
+                    .onExitCommand { cancelRename() }
+                Button("Cancel") { cancelRename() }
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { commitRename(project.id) }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else if isConfirmingDelete {
+                Text("Delete \"\(project.name)\"?")
+                    .font(.callout)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Button("Cancel") { confirmingDeleteID = nil }
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+                Button("Delete", role: .destructive) {
+                    confirmingDeleteID = nil
+                    do {
+                        try state.deleteProject(id: project.id)
+                        projects = state.availableProjects()
+                    } catch {
+                        state.message = "Cannot delete project: \(error.localizedDescription)"
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            } else {
+                Button {
+                    state.switchProject(to: project.id)
+                    isPresented = false
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .opacity(isActive ? 1 : 0)
+                            .frame(width: 14)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(project.name)
+                                .font(.callout.weight(isActive ? .semibold : .regular))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text("\(clipCount) \(clipCount == 1 ? "clip" : "clips") · \(formatTime(project.editedDuration))")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    confirmingDeleteID = nil
+                    renameText = project.name
+                    renamingID = project.id
+                    isRenameFocused = true
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .help("Rename project")
+
+                Button {
+                    renamingID = nil
+                    confirmingDeleteID = project.id
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .help("Delete project")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isActive
+                    ? Color.accentColor.opacity(theme.isDark ? 0.16 : 0.10)
+                    : (hovered ? theme.surfaceHover : Color.clear))
+        )
+        .onHover { isHovering in
+            hoveredID = isHovering ? project.id : (hoveredID == project.id ? nil : hoveredID)
+        }
+    }
+
+    private func commitRename(_ id: UUID) {
+        state.renameProject(id: id, to: renameText)
+        renamingID = nil
+        isRenameFocused = false
+        projects = state.availableProjects()
+    }
+
+    private func cancelRename() {
+        renamingID = nil
+        isRenameFocused = false
+    }
+}
+
 private struct CaptureOptionsPopover: View {
     let state: AppState
 
     var body: some View {
         let recording = state.phase == .recording
+        let displayOnlyDisabled = recording || !state.isCapturingDisplay
         VStack(alignment: .leading, spacing: 10) {
-            Text("Display Capture")
+            Text(state.isCapturingDisplay ? "Show in Recording" : "Window Capture")
                 .font(.headline)
             VStack(alignment: .leading, spacing: 8) {
-                optionToggle("Hide Gild", keyPath: \.hideApp)
-                optionToggle("Menu bar (crop when off)", keyPath: \.showMenuBar)
-                optionToggle("Dock & ⌘Tab switcher", keyPath: \.showDockAndSwitcher)
-                optionToggle("Notifications", keyPath: \.showNotifications)
-                optionToggle("Control Center & Spotlight", keyPath: \.showControlCenterAndSpotlight)
+                Group {
+                    Toggle("Gild app", isOn: Binding(
+                        get: { !state.captureOptions.hideApp },
+                        set: { value in state.updateCaptureOptions { $0.hideApp = !value } }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    optionToggle("Menu bar", keyPath: \.showMenuBar)
+                    optionToggle("Dock & ⌘Tab switcher", keyPath: \.showDockAndSwitcher)
+                    optionToggle("Notifications", keyPath: \.showNotifications)
+                    optionToggle("Control Center & Spotlight", keyPath: \.showControlCenterAndSpotlight)
+                }
+                .disabled(displayOnlyDisabled)
                 optionToggle("Mouse cursor", keyPath: \.showCursor)
+                    .disabled(recording)
             }
-            .disabled(recording)
             if recording {
-                Text("Stop recording to change capture visibility.")
+                Text("Stop recording to change what's shown.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !state.isCapturingDisplay {
+                Text("Display toggles apply when capturing a full display.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Turn items off to hide them (turning Menu bar off also crops the notch strip).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)
-        .frame(width: 250)
+        .frame(width: 260)
     }
 
     private func optionToggle(_ title: String, keyPath: WritableKeyPath<ScreenCaptureOptions, Bool>) -> some View {
@@ -232,18 +550,28 @@ private struct ShortcutsPopover: View {
     private let rows: [(key: String, label: String)] = [
         ("Space", "Play / Pause"),
         ("S", "Split"),
-        ("Q / [", "Trim Start"),
-        ("W / ]", "Trim End"),
+        ("Q / [", "Trim start"),
+        ("W / ]", "Trim end"),
         ("← / →", "Step frame"),
+        ("Shift + ←/→", "Jump ±1s"),
         ("J / K / L", "Jump ±2s / Pause"),
+        ("⌥ + ←/→", "Move clip"),
         ("T", "Transcript"),
         ("C", "Captions"),
         ("V", "Video / Camera"),
         ("Shift + Click", "Select range"),
         ("⌘ + Click", "Toggle clip"),
         ("⌘A", "Select all"),
+        ("Esc", "Clear selection"),
         ("Delete", "Delete clips"),
         ("⌘Z", "Undo"),
+        ("⌘⇧Z", "Redo"),
+        ("⌘N", "New project"),
+        ("⌘E", "Export MP4"),
+        ("⌘⇧R", "Record / Stop"),
+        ("⌘⇧D", "Discard last"),
+        ("⌃⌥⌘R", "Record / Stop (global)"),
+        ("⌃⌥⌘D", "Discard take (global)"),
     ]
 
     var body: some View {
@@ -268,7 +596,7 @@ private struct ShortcutsPopover: View {
             }
         }
         .padding(14)
-        .frame(width: 240)
+        .frame(width: 260)
     }
 }
 
@@ -326,9 +654,12 @@ private struct PreviewArea: View {
                 CameraPreview(session: state.engine.cameraSession, mirrored: editor.style.mirrorCamera)
             }
             if !editor.showsProject && !state.mode.capturesCamera {
-                Label("Screen recording ready", systemImage: "display")
-                    .font(.callout)
-                    .foregroundStyle(.white.opacity(0.65))
+                Label(
+                    state.phase == .recording ? "Recording screen…" : "Screen recording ready",
+                    systemImage: "display"
+                )
+                .font(.callout)
+                .foregroundStyle(.white.opacity(0.65))
             }
             PlayerView(player: editor.player.player, isVisible: editor.showsProject)
                 .allowsHitTesting(editor.showsProject)
@@ -342,6 +673,60 @@ private struct PreviewArea: View {
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(12)
+            }
+
+            if editor.hasPendingTranscriptsForCaptions {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Transcribing for captions…")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.72), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
+                .environment(\.colorScheme, .dark)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .padding(12)
+            }
+
+            if let exportedURL = editor.exportBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("Exported")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.white)
+                    Button("Reveal in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Open") {
+                        NSWorkspace.shared.open(exportedURL)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button {
+                        editor.exportBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.black.opacity(0.82), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                .environment(\.colorScheme, .dark)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .padding(12)
             }
         }
         .aspectRatio(16 / 9, contentMode: .fit)
@@ -376,7 +761,7 @@ private struct TransportBar: View {
             TimeLabel(player: player, duration: player.duration)
                 .fixedSize()
 
-            if hasClips, editor.state.phase != .recording {
+            if hasClips, editor.state.phase != .recording, editor.state.mode.capturesCamera {
                 Picker("Preview", selection: Binding(get: { editor.showsCamera }, set: { editor.showsCamera = $0 })) {
                     Text("Video").tag(false)
                     Text("Camera").tag(true)
@@ -388,11 +773,26 @@ private struct TransportBar: View {
             }
 
             if let message = editor.state.message ?? player.error {
-                Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 4) {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(message)
+                    if editor.state.message != nil {
+                        Button {
+                            editor.state.message = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 16, height: 16)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss message")
+                    }
+                }
             }
 
             Spacer(minLength: 8)
@@ -432,6 +832,13 @@ private struct TransportBar: View {
                     help: "Undo the last edit (⌘Z)",
                     disabled: !editor.canEdit || !editor.canUndo
                 ) { editor.undo() }
+
+                transportIconButton(
+                    title: "Redo",
+                    systemImage: "arrow.uturn.forward",
+                    help: "Redo (⌘⇧Z)",
+                    disabled: !editor.canEdit || !editor.canRedo
+                ) { editor.redo() }
 
                 Rectangle()
                     .fill(theme.divider)
@@ -537,6 +944,101 @@ private struct TimeLabel: NSViewRepresentable {
         func show(_ time: Double) {
             // Same width for any time up to 99 minutes, so the layout never moves.
             stringValue = "\(formatTime(time, tenths: true)) / \(formatTime(duration, tenths: true))"
+        }
+    }
+}
+
+/// Observes macOS's native Video Effects (Portrait blur, Background replacement,
+/// Studio Light, Center Stage) and Microphone Modes (Voice Isolation, Wide Spectrum).
+@MainActor
+@Observable
+final class SystemCaptureEffects {
+    static let shared = SystemCaptureEffects()
+
+    private(set) var portraitEnabled = AVCaptureDevice.isPortraitEffectEnabled
+    private(set) var backgroundEnabled = AVCaptureDevice.isBackgroundReplacementEnabled
+    private(set) var studioLightEnabled = AVCaptureDevice.isStudioLightEnabled
+    private(set) var centerStageEnabled = AVCaptureDevice.isCenterStageEnabled
+    private(set) var micMode = AVCaptureDevice.activeMicrophoneMode
+
+    @ObservationIgnored private var kvoProxy: KVOProxy?
+
+    private final class KVOProxy: NSObject {
+        private let keyPaths = [
+            "portraitEffectEnabled",
+            "backgroundReplacementEnabled",
+            "studioLightEnabled",
+            "centerStageEnabled",
+            "activeMicrophoneMode",
+        ]
+        private let onChange: @Sendable () -> Void
+
+        init(onChange: @escaping @Sendable () -> Void) {
+            self.onChange = onChange
+            super.init()
+            for keyPath in keyPaths {
+                AVCaptureDevice.addObserver(self, forKeyPath: keyPath, options: [.new], context: nil)
+            }
+        }
+
+        deinit {
+            for keyPath in keyPaths {
+                AVCaptureDevice.removeObserver(self, forKeyPath: keyPath)
+            }
+        }
+
+        override func observeValue(
+            forKeyPath keyPath: String?,
+            of object: Any?,
+            change: [NSKeyValueChangeKey: Any]?,
+            context: UnsafeMutableRawPointer?
+        ) {
+            onChange()
+        }
+    }
+
+    private init() {
+        kvoProxy = KVOProxy { [weak self] in
+            Task { @MainActor in self?.sync() }
+        }
+    }
+
+    private func sync() {
+        portraitEnabled = AVCaptureDevice.isPortraitEffectEnabled
+        backgroundEnabled = AVCaptureDevice.isBackgroundReplacementEnabled
+        studioLightEnabled = AVCaptureDevice.isStudioLightEnabled
+        centerStageEnabled = AVCaptureDevice.isCenterStageEnabled
+        micMode = AVCaptureDevice.activeMicrophoneMode
+    }
+
+    var hasVideoEffect: Bool {
+        portraitEnabled || backgroundEnabled || studioLightEnabled || centerStageEnabled
+    }
+
+    var hasCustomMicMode: Bool {
+        micMode != .standard
+    }
+
+    var videoEffectSummary: String {
+        var active: [String] = []
+        if portraitEnabled { active.append("Blur") }
+        if backgroundEnabled { active.append("Background") }
+        if studioLightEnabled { active.append("Studio Light") }
+        if centerStageEnabled { active.append("Center Stage") }
+        return active.isEmpty ? "Off" : active.joined(separator: ", ")
+    }
+
+    var videoEffectsHelp: String {
+        hasVideoEffect
+            ? "macOS Camera Effects — Active: \(videoEffectSummary)"
+            : "macOS Camera Effects (Portrait blur, Background / greenscreen, Studio Light)"
+    }
+
+    var micModeHelp: String {
+        switch micMode {
+        case .voiceIsolation: "macOS Mic Mode — Active: Voice Isolation"
+        case .wideSpectrum: "macOS Mic Mode — Active: Wide Spectrum"
+        default: "macOS Mic Mode (Voice Isolation, Wide Spectrum)"
         }
     }
 }

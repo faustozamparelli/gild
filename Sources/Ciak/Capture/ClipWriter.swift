@@ -22,6 +22,7 @@ final class ClipWriter {
     private let writer: AVAssetWriter
     private var inputs: [TrackRole: AVAssetWriterInput] = [:]
     private var lastVideoTime: [TrackRole: CMTime] = [:]
+    private var lastVideoBuffer: [TrackRole: CMSampleBuffer] = [:]
     private var waitingForEnd: Set<TrackRole> = []
     private var finished = false
     private(set) var droppedSamples = 0
@@ -102,6 +103,7 @@ final class ClipWriter {
         }
         if input.append(sample), !role.isAudio {
             lastVideoTime[role] = time
+            lastVideoBuffer[role] = sample
         }
     }
 
@@ -123,10 +125,10 @@ final class ClipWriter {
         var first = 0
         var last = count
         if time < start {
-            first = min(count, Int(((start - time).seconds * rate).rounded()))
+            first = max(0, min(count, Int(((start - time).seconds * rate).rounded())))
         }
         if let end, bufferEnd > end {
-            last = max(first, Int(((end - time).seconds * rate).rounded()))
+            last = min(count, max(first, Int(((end - time).seconds * rate).rounded())))
         }
         if first == 0, last == count { return buffer }
         if first >= last { return nil }
@@ -153,14 +155,34 @@ final class ClipWriter {
     func finalize(heldFrames: [TrackRole: CMSampleBuffer], completion: @escaping (Result<Double, Error>) -> Void) {
         guard !finished, let end else { return }
         finished = true
+        guard writer.status == .writing else {
+            lastVideoBuffer.removeAll()
+            completion(.failure(writer.error ?? CaptureError.writer("writing failed")))
+            return
+        }
         for role in roles where !role.isAudio {
+            guard let held = lastVideoBuffer[role] ?? heldFrames[role],
+                  let input = inputs[role] else { continue }
+            if lastVideoTime[role] == nil {
+                if input.isReadyForMoreMediaData, let startCopy = held.retimed(to: start) {
+                    if input.append(startCopy) {
+                        lastVideoTime[role] = start
+                        lastVideoBuffer[role] = startCopy
+                    }
+                }
+            }
             // A static screen sends no frames; repeat the last one at the end
             // time so the track lasts as long as the audio.
-            if let held = heldFrames[role], let last = lastVideoTime[role], last < end - CMTime(value: 1, timescale: 120),
-               let input = inputs[role], input.isReadyForMoreMediaData,
-               let copy = held.retimed(to: end - CMTime(value: 1, timescale: 600)) {
-                input.append(copy)
+            if let last = lastVideoTime[role], last < end - CMTime(value: 1, timescale: 120),
+               input.isReadyForMoreMediaData,
+               let endCopy = held.retimed(to: end - CMTime(value: 1, timescale: 600)) {
+                input.append(endCopy)
             }
+        }
+        lastVideoBuffer.removeAll()
+        guard writer.status == .writing else {
+            completion(.failure(writer.error ?? CaptureError.writer("writing failed")))
+            return
         }
         writer.endSession(atSourceTime: end)
         for input in inputs.values { input.markAsFinished() }
@@ -179,6 +201,7 @@ final class ClipWriter {
     func cancel() {
         guard !finished else { return }
         finished = true
+        lastVideoBuffer.removeAll()
         writer.cancelWriting()
         try? FileManager.default.removeItem(at: url)
     }
@@ -188,12 +211,14 @@ final class ClipWriter {
 
 enum CaptureError: LocalizedError {
     case missingSource(String)
+    case stream(String)
     case writer(String)
     case permission(String)
 
     var errorDescription: String? {
         switch self {
         case .missingSource(let name): "No \(name) source is available."
+        case .stream(let message): message
         case .writer(let message): "Recording failed: \(message)"
         case .permission(let name): "Gild has no \(name) permission. Allow it in System Settings > Privacy & Security."
         }

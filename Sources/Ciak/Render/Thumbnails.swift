@@ -12,31 +12,61 @@ final class Thumbnails {
         var image: CGImage
     }
 
+    private struct Job {
+        let token = UUID()
+        let name: String
+        let url: URL
+        let trackID: CMPersistentTrackID
+        let duration: Double
+    }
+
+    private static let maxConcurrent = 2
+
     /// By file path (file names repeat across projects).
     private(set) var frames: [String: [Frame]] = [:]
-    @ObservationIgnored private var pending: Set<String> = []
+    @ObservationIgnored private var requested: Set<String> = []
+    @ObservationIgnored private var queue: [Job] = []
+    @ObservationIgnored private var activeTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var activeTokens: [String: UUID] = [:]
+    @ObservationIgnored private var generation: UInt64 = 0
 
     /// Starts making pictures for `clip` if it has none yet.
     func request(_ clip: Clip, url: URL) {
         let name = url.path
-        guard clip.status == .complete, frames[name] == nil, !pending.contains(name) else { return }
-        pending.insert(name)
+        guard clip.status == .complete, frames[name] == nil, !requested.contains(name) else { return }
+        requested.insert(name)
         let role: TrackRole = clip.hasScreen ? .screen : .camera
         let trackID = CMPersistentTrackID((clip.tracks.firstIndex(of: role) ?? 0) + 1)
-        let duration = clip.duration
-        let mirrored = role == .camera
-        Task.detached(priority: .utility) {
-            let made = await Self.make(url: url, trackID: trackID, duration: duration, mirrored: mirrored)
-            await MainActor.run {
-                self.pending.remove(name)
-                self.frames[name] = made
-            }
+        queue.append(Job(name: name, url: url, trackID: trackID, duration: clip.duration))
+        drainQueue()
+    }
+
+    /// Prunes a discarded clip from cached frames, pending queue, and active tasks.
+    func remove(fileName: String) {
+        let matches: (String) -> Bool = { path in
+            path == fileName || URL(fileURLWithPath: path).lastPathComponent == fileName
         }
+        for key in Array(frames.keys) where matches(key) {
+            frames.removeValue(forKey: key)
+        }
+        requested = requested.filter { !matches($0) }
+        queue.removeAll { matches($0.name) }
+        for (key, task) in activeTasks where matches(key) {
+            task.cancel()
+            activeTasks.removeValue(forKey: key)
+            activeTokens.removeValue(forKey: key)
+        }
+        drainQueue()
     }
 
     func removeAll() {
+        generation &+= 1
+        for task in activeTasks.values { task.cancel() }
+        activeTasks.removeAll()
+        activeTokens.removeAll()
+        queue.removeAll()
+        requested.removeAll()
         frames = [:]
-        pending = []
     }
 
     /// The picture of the file at `url` closest to file time `time`.
@@ -44,7 +74,32 @@ final class Thumbnails {
         frames[url.path]?.min { abs($0.time - time) < abs($1.time - time) }?.image
     }
 
-    nonisolated private static func make(url: URL, trackID: CMPersistentTrackID, duration: Double, mirrored: Bool) async -> [Frame] {
+    private func drainQueue() {
+        while activeTasks.count < Self.maxConcurrent, !queue.isEmpty {
+            let job = queue.removeFirst()
+            guard requested.contains(job.name), frames[job.name] == nil, activeTasks[job.name] == nil else { continue }
+            let gen = generation
+            let token = job.token
+            let task = Task.detached(priority: .utility) {
+                let made = await Self.make(url: job.url, trackID: job.trackID, duration: job.duration)
+                await MainActor.run {
+                    guard self.generation == gen, self.activeTokens[job.name] == token else { return }
+                    self.activeTokens.removeValue(forKey: job.name)
+                    self.activeTasks.removeValue(forKey: job.name)
+                    let stillWanted = self.requested.remove(job.name) != nil
+                    if stillWanted, !made.isEmpty {
+                        self.frames[job.name] = made
+                    }
+                    self.drainQueue()
+                }
+            }
+            activeTokens[job.name] = token
+            activeTasks[job.name] = task
+        }
+    }
+
+    nonisolated private static func make(url: URL, trackID: CMPersistentTrackID, duration: Double) async -> [Frame] {
+        guard !Task.isCancelled else { return [] }
         let asset = AVURLAsset(url: url)
         guard let track = try? await asset.loadTrack(withTrackID: trackID) else { return [] }
         // A composition with only the chosen track, so the generator does not
@@ -62,20 +117,11 @@ final class Thumbnails {
         let times = (0..<count).map { CMTime(seconds: duration * (Double($0) + 0.5) / Double(count), preferredTimescale: 600) }
         var frames: [Frame] = []
         for await result in generator.images(for: times) {
+            if Task.isCancelled { return [] }
             if case .success(let requested, let image, _) = result {
-                frames.append(Frame(time: requested.seconds, image: mirrored ? mirror(image) : image))
+                frames.append(Frame(time: requested.seconds, image: image))
             }
         }
         return frames.sorted { $0.time < $1.time }
-    }
-
-    nonisolated private static func mirror(_ image: CGImage) -> CGImage {
-        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)
-        else { return image }
-        context.translateBy(x: CGFloat(image.width), y: 0)
-        context.scaleBy(x: -1, y: 1)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        return context.makeImage() ?? image
     }
 }

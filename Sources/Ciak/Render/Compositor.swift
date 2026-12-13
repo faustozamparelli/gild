@@ -1,7 +1,7 @@
-import AppKit
 import AVFoundation
 import CoreImage
 import CoreText
+import ImageIO
 import Metal
 
 /// What the compositor draws for one stretch of the edited video (one clip).
@@ -20,19 +20,26 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let style: VideoStyle
     let captions: [CaptionCue]
     let autoZoom: AutoZoomTrack?
+    let showWatermark: Bool
 
     init(timeRange: CMTimeRange, layout: ClipLayout, screenTrackID: CMPersistentTrackID?,
          cameraTrackID: CMPersistentTrackID?, style: VideoStyle, captions: [CaptionCue] = [],
-         autoZoom: AutoZoomTrack? = nil) {
+         autoZoom: AutoZoomTrack? = nil, showWatermark: Bool = true, decodeAllTracks: Bool = false) {
         self.timeRange = timeRange
         self.layout = layout
         self.style = style
         self.captions = captions
         self.autoZoom = autoZoom
-        // Only ask for the sources this layout draws, so the others are not decoded.
+        self.showWatermark = showWatermark
+        // Only draw the sources this layout uses.
         self.screenTrackID = layout.usesScreen ? screenTrackID : nil
         self.cameraTrackID = layout.usesCamera ? cameraTrackID : nil
-        requiredSourceTrackIDs = [self.screenTrackID, self.cameraTrackID].compactMap { $0 }.map { NSNumber(value: $0) }
+        // In preview (`decodeAllTracks`), request every present video track so
+        // switching layouts while paused never drops an unprimed decoder.
+        let requestedTracks: [CMPersistentTrackID?] = decodeAllTracks
+            ? [screenTrackID, cameraTrackID]
+            : [self.screenTrackID, self.cameraTrackID]
+        requiredSourceTrackIDs = requestedTracks.compactMap { $0 }.map { NSNumber(value: $0) }
     }
 }
 
@@ -47,11 +54,17 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
 final class Compositor: NSObject, AVVideoCompositing {
     /// One Metal-backed context for the whole app (contexts are expensive).
     static let context: CIContext = {
-        let options: [CIContextOption: Any] = [.cacheIntermediates: false, .name: "Ciak"]
+        let options: [CIContextOption: Any] = [.cacheIntermediates: false, .name: "Gild"]
         if let device = MTLCreateSystemDefaultDevice() { return CIContext(mtlDevice: device, options: options) }
         return CIContext(options: options)
     }()
     static let outputColorSpace = CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static let defaultPhotoAccent: [Double] = [0.66, 0.33, 0.97]
+    private static let cacheLock = NSLock()
+    private static var sharedBackgroundImages: [BackgroundKey: CIImage] = [:]
+    private static var sharedWatermarkImages: [WatermarkCacheKey: CIImage] = [:]
+    private static var sharedPhotoCaptionAccents: [String: [Double]] = [:]
 
     let sourcePixelBufferAttributes: [String: any Sendable]? = [
         kCVPixelBufferPixelFormatTypeKey as String: [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -64,16 +77,40 @@ final class Compositor: NSObject, AVVideoCompositing {
         kCVPixelBufferMetalCompatibilityKey as String: true,
     ]
 
-    private let queue = DispatchQueue(label: "dev.ciak.compositor", qos: .userInitiated)
-    // Queue state.
+    private let queue = DispatchQueue(label: "dev.gild.compositor", qos: .userInitiated)
+    private let generationLock = NSLock()
+    private var generation: UInt64 = 0
+    // Per-instance queue state.
     private var backdrops: [BackdropKey: CIImage] = [:]
     private var overlayShadows: [OverlayShadowKey: CIImage] = [:]
     private var captionImages: [CaptionCacheKey: CIImage] = [:]
+
+    private static let watermarkSource: CIImage? = {
+        let candidates: [URL?] = [
+            Bundle.main.url(forResource: "Watermark", withExtension: "png"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("Resources/Watermark.png"),
+        ]
+        for case let url? in candidates {
+            // Tag with outputColorSpace so the sRGB -> Rec.709 transfer mismatch
+            // doesn't lift the dark pill or wash out the metallic gold.
+            if let image = CIImage(contentsOf: url, options: [.colorSpace: outputColorSpace]) {
+                return image
+            }
+        }
+        return nil
+    }()
 
     private struct BackdropKey: Hashable {
         var geometry: FrameGeometry
         var background: String
         var image: String?
+    }
+
+    private struct BackgroundKey: Hashable {
+        var background: String
+        var imagePath: String?
+        var canvas: CGSize
     }
 
     private struct OverlayShadowKey: Hashable {
@@ -86,6 +123,22 @@ final class Compositor: NSObject, AVVideoCompositing {
         var cue: CaptionCue
         var activeWordIndex: Int?
         var canvas: CGSize
+        var overlayRect: CGRect?
+        var accentR: Int
+        var accentG: Int
+        var accentB: Int
+    }
+
+    private struct WatermarkCacheKey: Hashable {
+        var corner: BubbleCorner
+        var margin: CGFloat
+        var canvas: CGSize
+    }
+
+    private func currentGeneration() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return generation
     }
 
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {
@@ -97,10 +150,15 @@ final class Compositor: NSObject, AVVideoCompositing {
     }
 
     func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+        let gen = currentGeneration()
         queue.async { [self] in
+            guard gen == currentGeneration() else {
+                request.finishCancelledRequest()
+                return
+            }
             guard let instruction = request.videoCompositionInstruction as? FrameInstruction,
                   let output = request.renderContext.newPixelBuffer() else {
-                request.finish(with: NSError(domain: "Ciak", code: 1, userInfo: [NSLocalizedDescriptionKey: "No frame to draw"]))
+                request.finish(with: NSError(domain: "Gild", code: 1, userInfo: [NSLocalizedDescriptionKey: "No frame to draw"]))
                 return
             }
             let image = frame(for: instruction, request: request)
@@ -110,7 +168,11 @@ final class Compositor: NSObject, AVVideoCompositing {
         }
     }
 
-    func cancelAllPendingVideoCompositionRequests() {}
+    func cancelAllPendingVideoCompositionRequests() {
+        generationLock.lock()
+        generation &+= 1
+        generationLock.unlock()
+    }
 
     private func frame(for instruction: FrameInstruction, request: AVAsynchronousVideoCompositionRequest) -> CIImage {
         let canvas = request.renderContext.size
@@ -123,26 +185,29 @@ final class Compositor: NSObject, AVVideoCompositing {
 
         func drawScreen(over background: CIImage) -> CIImage {
             guard let rect = geometry.screenRect, let screenBuffer else { return background }
-            var source = CIImage(cvPixelBuffer: screenBuffer)
+            let source = CIImage(cvPixelBuffer: screenBuffer)
+            let fullExtent = source.extent
+            guard fullExtent.width > 0 && fullExtent.height > 0 else { return background }
+            var sourceRect = fullExtent
             if let zoom = instruction.autoZoom, !zoom.isEmpty {
                 let z = zoom.state(at: request.compositionTime.seconds)
                 if z.scale > 1.001 {
-                    let extent = source.extent
-                    let cropW = extent.width / z.scale
-                    let cropH = extent.height / z.scale
+                    let cropW = fullExtent.width / z.scale
+                    let cropH = fullExtent.height / z.scale
                     // Core Image Y=0 is bottom, cursor Y=0 is top.
-                    let cx = extent.minX + z.focusX * extent.width
-                    let cy = extent.minY + (1.0 - z.focusY) * extent.height
-                    let cropX = min(max(cx - cropW / 2, extent.minX), extent.maxX - cropW)
-                    let cropY = min(max(cy - cropH / 2, extent.minY), extent.maxY - cropH)
-                    source = source.cropped(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH))
+                    let cx = fullExtent.minX + z.focusX * fullExtent.width
+                    let cy = fullExtent.minY + (1.0 - z.focusY) * fullExtent.height
+                    let cropX = min(max(cx - cropW / 2, fullExtent.minX), fullExtent.maxX - cropW)
+                    let cropY = min(max(cy - cropH / 2, fullExtent.minY), fullExtent.maxY - cropH)
+                    sourceRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
                 }
             }
-            let extent = source.extent
-            let placed = source.samplingLinear()
-                .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
-                    .concatenating(CGAffineTransform(scaleX: rect.width / extent.width, y: rect.height / extent.height))
+            guard sourceRect.width > 0 && sourceRect.height > 0 else { return background }
+            let placed = source.clampedToExtent().samplingLinear()
+                .transformed(by: CGAffineTransform(translationX: -sourceRect.minX, y: -sourceRect.minY)
+                    .concatenating(CGAffineTransform(scaleX: rect.width / sourceRect.width, y: rect.height / sourceRect.height))
                     .concatenating(CGAffineTransform(translationX: rect.minX, y: rect.minY)))
+                .cropped(to: rect)
             return Self.masked(placed, over: background, rect: rect, radius: geometry.screenRadius)
         }
 
@@ -166,11 +231,19 @@ final class Compositor: NSObject, AVVideoCompositing {
             image = drawScreen(over: image)
         }
 
+        if instruction.showWatermark,
+           let mark = watermarkImage(corner: instruction.style.watermarkCorner,
+                                     margin: CGFloat(instruction.style.watermarkMargin),
+                                     canvas: canvas) {
+            image = mark.composited(over: image)
+        }
+
         if !instruction.captions.isEmpty {
             let t = request.compositionTime.seconds
             if let cue = Self.cue(at: t, in: instruction.captions) {
                 let activeIndex = cue.words.lastIndex { $0.start <= t }
-                let caption = captionImage(for: cue, activeWordIndex: activeIndex, canvas: canvas)
+                let accent = Self.captionAccent(for: instruction.style)
+                let caption = captionImage(for: cue, activeWordIndex: activeIndex, accent: accent, geometry: geometry)
                 image = caption.composited(over: image)
             }
         }
@@ -181,11 +254,14 @@ final class Compositor: NSObject, AVVideoCompositing {
     /// `source` scaled to cover `rect` (center crop), optionally mirrored left-right.
     static func fill(_ source: CIImage, into rect: CGRect, mirrored: Bool) -> CIImage {
         let extent = source.extent
+        guard extent.width > 0 && extent.height > 0, !extent.isInfinite else {
+            return CIImage(color: .black).cropped(to: rect)
+        }
         let scale = max(rect.width / extent.width, rect.height / extent.height)
         let transform = CGAffineTransform(translationX: -extent.midX, y: -extent.midY)
             .concatenating(CGAffineTransform(scaleX: mirrored ? -scale : scale, y: scale))
             .concatenating(CGAffineTransform(translationX: rect.midX, y: rect.midY))
-        return source.samplingLinear().transformed(by: transform).cropped(to: rect)
+        return source.clampedToExtent().samplingLinear().transformed(by: transform).cropped(to: rect)
     }
 
     /// `image` drawn over `background` inside a rounded rectangle (a circle
@@ -285,15 +361,39 @@ final class Compositor: NSObject, AVVideoCompositing {
         return rendered
     }
 
+    private func cachedBackground(_ style: VideoStyle, size: CGSize) -> CIImage {
+        let key = BackgroundKey(background: style.background, imagePath: style.backgroundImagePath, canvas: size)
+        Self.cacheLock.lock()
+        if let cached = Self.sharedBackgroundImages[key] {
+            Self.cacheLock.unlock()
+            return cached
+        }
+        Self.cacheLock.unlock()
+
+        let raw = Self.background(style, size: size)
+        let rendered = Self.renderToBuffer(raw, size: size) ?? raw
+
+        Self.cacheLock.lock()
+        if Self.sharedBackgroundImages.count >= 4 {
+            Self.sharedBackgroundImages.removeAll(keepingCapacity: true)
+        }
+        Self.sharedBackgroundImages[key] = rendered
+        Self.cacheLock.unlock()
+        return rendered
+    }
+
     /// Background plus base-layer shadows, drawn once into a GPU-backed buffer
     /// so frames only reference it. Floating overlay shadows are drawn later,
     /// right before the overlay itself.
     private func backdrop(_ geometry: FrameGeometry, style: VideoStyle) -> CIImage {
+        let canvas = CGRect(origin: .zero, size: geometry.canvas)
+        guard geometry.showsBackground else {
+            return CIImage(color: .black).cropped(to: canvas)
+        }
         let key = BackdropKey(geometry: geometry, background: style.background, image: style.backgroundImagePath)
         if let cached = backdrops[key] { return cached }
-        let canvas = CGRect(origin: .zero, size: geometry.canvas)
-        var image = geometry.showsBackground ? Self.background(style, size: geometry.canvas) : CIImage(color: .black).cropped(to: canvas)
-        if geometry.shadow && geometry.showsBackground {
+        var image = cachedBackground(style, size: geometry.canvas)
+        if geometry.shadow {
             let shadowTargets: [(CGRect?, CGFloat)] = if geometry.hasFloatingOverlay {
                 geometry.cameraOnTop
                     ? [(geometry.screenRect, geometry.screenRadius)]
@@ -308,6 +408,7 @@ final class Compositor: NSObject, AVVideoCompositing {
         }
         image = image.cropped(to: canvas)
         let rendered = Self.renderToBuffer(image, size: geometry.canvas) ?? image
+        if backdrops.count >= 8 { backdrops.removeAll(keepingCapacity: true) }
         backdrops[key] = rendered
         return rendered
     }
@@ -318,21 +419,63 @@ final class Compositor: NSObject, AVVideoCompositing {
                                          kCVPixelBufferMetalCompatibilityKey as String: true]
         CVPixelBufferCreate(nil, Int(size.width), Int(size.height), kCVPixelFormatType_32BGRA, attributes as CFDictionary, &buffer)
         guard let buffer else { return nil }
-        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let space = Self.outputColorSpace
         context.render(image, to: buffer, bounds: CGRect(origin: .zero, size: size), colorSpace: space)
         return CIImage(cvPixelBuffer: buffer, options: [.colorSpace: space])
+    }
+
+    /// Loads a custom background photo downsampled to max 2560 px (applying EXIF
+    /// orientation), converts wide-gamut color spaces into sRGB, and tags the
+    /// resulting bitmap with `outputColorSpace` so Rec.709 output stays rich.
+    private static func loadNormalizedPhoto(at path: String) -> CIImage? {
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2560,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let rawCG = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        let w = rawCG.width
+        let h = rawCG.height
+        guard w > 0, h > 0 else { return nil }
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return CIImage(cgImage: rawCG, options: [.colorSpace: outputColorSpace])
+        }
+        ctx.draw(rawCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let normalized = ctx.makeImage() else {
+            return CIImage(cgImage: rawCG, options: [.colorSpace: outputColorSpace])
+        }
+        return CIImage(cgImage: normalized, options: [.colorSpace: outputColorSpace])
     }
 
     /// The style's background filling `size`: an image (center-cropped), a
     /// gradient from top-left to bottom-right, or a solid color.
     static func background(_ style: VideoStyle, size: CGSize) -> CIImage {
         let rect = CGRect(origin: .zero, size: size)
-        if let path = style.backgroundImagePath, let source = CIImage(contentsOf: URL(fileURLWithPath: path)) {
+        if let path = style.backgroundImagePath,
+           let source = loadNormalizedPhoto(at: path) {
             return fill(source, into: rect, mirrored: false)
         }
         let preset = BackgroundPreset.named(style.background)
-        let space = CGColorSpace(name: CGColorSpace.sRGB)!
-        func color(_ c: [Double]) -> CIColor { CIColor(red: c[0], green: c[1], blue: c[2], alpha: 1, colorSpace: space)! }
+        let space = Self.outputColorSpace
+        func color(_ c: [Double]) -> CIColor {
+            CIColor(red: c[0], green: c[1], blue: c[2], alpha: 1, colorSpace: space)
+                ?? CIColor(red: c[0], green: c[1], blue: c[2], alpha: 1)
+        }
         if preset.from == preset.to { return CIImage(color: color(preset.from)).cropped(to: rect) }
         let gradient = CIFilter(name: "CILinearGradient", parameters: [
             "inputPoint0": CIVector(x: 0, y: size.height),
@@ -341,6 +484,91 @@ final class Compositor: NSObject, AVVideoCompositing {
             "inputColor1": color(preset.to),
         ])?.outputImage ?? CIImage(color: color(preset.from))
         return gradient.cropped(to: rect)
+    }
+
+    /// Resolves the caption active-word highlight color for `style` (preset
+    /// accent or harmonized photo accent).
+    private static func captionAccent(for style: VideoStyle) -> [Double] {
+        guard let path = style.backgroundImagePath else {
+            return BackgroundPreset.named(style.background).captionAccent
+        }
+        cacheLock.lock()
+        if let cached = sharedPhotoCaptionAccents[path] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let accent = extractPhotoAccent(at: path) ?? defaultPhotoAccent
+
+        cacheLock.lock()
+        if sharedPhotoCaptionAccents.count >= 8 {
+            sharedPhotoCaptionAccents.removeAll(keepingCapacity: true)
+        }
+        sharedPhotoCaptionAccents[path] = accent
+        cacheLock.unlock()
+        return accent
+    }
+
+    private static func extractPhotoAccent(at path: String) -> [Double]? {
+        guard let photo = loadNormalizedPhoto(at: path),
+              photo.extent.width > 0, photo.extent.height > 0,
+              let avg = CIFilter(name: "CIAreaAverage", parameters: [
+                  kCIInputImageKey: photo,
+                  kCIInputExtentKey: CIVector(cgRect: photo.extent),
+              ])?.outputImage else {
+            return nil
+        }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        context.render(
+            avg,
+            toBitmap: &pixel,
+            rowBytes: 4,
+            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+            format: .RGBA8,
+            colorSpace: outputColorSpace
+        )
+        let r = Double(pixel[0]) / 255.0
+        let g = Double(pixel[1]) / 255.0
+        let b = Double(pixel[2]) / 255.0
+        let maxC = max(r, g, b)
+        let minC = min(r, g, b)
+        let delta = maxC - minC
+        let sat = maxC > 0 ? delta / maxC : 0
+        guard delta >= 0.06, sat >= 0.10 else { return nil }
+
+        var hue: Double
+        if maxC == r {
+            hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6)
+        } else if maxC == g {
+            hue = (b - r) / delta + 2
+        } else {
+            hue = (r - g) / delta + 4
+        }
+        hue /= 6.0
+        if hue < 0 { hue += 1.0 }
+
+        // Keep deep blues bright enough to read cleanly on the dark caption pill.
+        let isDeepBlue = hue >= 0.58 && hue <= 0.72
+        let targetS = isDeepBlue ? min(max(sat * 1.15, 0.52), 0.65) : min(max(sat * 1.25, 0.58), 0.78)
+        let targetV = isDeepBlue ? 0.98 : 0.94
+        return hsvToRGB(h: hue, s: targetS, v: targetV)
+    }
+
+    private static func hsvToRGB(h: Double, s: Double, v: Double) -> [Double] {
+        let sector = Int(floor(h * 6.0))
+        let f = h * 6.0 - Double(sector)
+        let p = v * (1.0 - s)
+        let q = v * (1.0 - f * s)
+        let t = v * (1.0 - (1.0 - f) * s)
+        switch sector % 6 {
+        case 0: return [v, t, p]
+        case 1: return [q, v, p]
+        case 2: return [p, v, t]
+        case 3: return [p, q, v]
+        case 4: return [t, p, v]
+        default: return [v, p, q]
+        }
     }
 
     // MARK: Captions
@@ -353,7 +581,7 @@ final class Compositor: NSObject, AVVideoCompositing {
             let cue = captions[mid]
             if time < cue.start {
                 high = mid - 1
-            } else if time > cue.end {
+            } else if time >= cue.end {
                 low = mid + 1
             } else {
                 return cue
@@ -362,33 +590,81 @@ final class Compositor: NSObject, AVVideoCompositing {
         return nil
     }
 
-    private func captionImage(for cue: CaptionCue, activeWordIndex: Int?, canvas: CGSize) -> CIImage {
-        let key = CaptionCacheKey(cue: cue, activeWordIndex: activeWordIndex, canvas: canvas)
+    private static func makeCaptionFont(size: CGFloat) -> CTFont {
+        let baseFont = CTFontCreateUIFontForLanguage(.system, size, nil)
+            ?? CTFontCreateWithName("HelveticaNeue-Bold" as CFString, size, nil)
+        let baseDesc = CTFontCopyFontDescriptor(baseFont)
+        let boldDesc = CTFontDescriptorCreateCopyWithSymbolicTraits(baseDesc, .boldTrait, .boldTrait) ?? baseDesc
+        // Rounded design of the system font (the CoreText trait behind
+        // NSFontDescriptor.SystemDesign.rounded), bold; plain bold if unavailable.
+        let roundedTraits: [CFString: Any] = [
+            "NSCTFontUIFontDesignTrait" as CFString: "NSCTFontUIFontDesignRounded",
+            kCTFontSymbolicTrait: CTFontSymbolicTraits.boldTrait.rawValue,
+            kCTFontWeightTrait: 0.4,
+        ]
+        let roundedDesc = CTFontDescriptorCreateCopyWithAttributes(baseDesc, [kCTFontTraitsAttribute: roundedTraits] as CFDictionary)
+        let rounded = CTFontCreateWithFontDescriptor(roundedDesc, size, nil)
+        if CTFontGetSymbolicTraits(rounded).contains(.boldTrait) { return rounded }
+        return CTFontCreateWithFontDescriptor(boldDesc, size, nil)
+    }
+
+    private func captionImage(for cue: CaptionCue, activeWordIndex: Int?, accent: [Double], geometry: FrameGeometry) -> CIImage {
+        let canvas = geometry.canvas
+        let overlayRect: CGRect? = geometry.hasFloatingOverlay
+            ? (geometry.cameraOnTop ? geometry.cameraRect : geometry.screenRect)
+            : nil
+        let aR = max(0, min(255, Int((accent[0] * 255).rounded())))
+        let aG = max(0, min(255, Int((accent[1] * 255).rounded())))
+        let aB = max(0, min(255, Int((accent[2] * 255).rounded())))
+        let key = CaptionCacheKey(
+            cue: cue,
+            activeWordIndex: activeWordIndex,
+            canvas: canvas,
+            overlayRect: overlayRect,
+            accentR: aR,
+            accentG: aG,
+            accentB: aB
+        )
         if let cached = captionImages[key] { return cached }
 
         let k = canvas.height / 1080
         let fontSize = 36 * k
-        let baseFont = NSFont.systemFont(ofSize: fontSize, weight: .bold)
-        let font = baseFont.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: fontSize) } ?? baseFont
+        let font = Self.makeCaptionFont(size: fontSize)
 
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        paragraph.lineBreakMode = .byWordWrapping
+        var alignment = CTTextAlignment.center
+        var lineBreak = CTLineBreakMode.byWordWrapping
+        let paragraph: CTParagraphStyle = withUnsafePointer(to: &alignment) { alignPtr in
+            withUnsafePointer(to: &lineBreak) { breakPtr in
+                let settings = [
+                    CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: alignPtr),
+                    CTParagraphStyleSetting(spec: .lineBreakMode, valueSize: MemoryLayout<CTLineBreakMode>.size, value: breakPtr),
+                ]
+                return CTParagraphStyleCreate(settings, settings.count)
+            }
+        }
+
+        let space = Self.outputColorSpace
+        let normalColor = CGColor(colorSpace: space, components: [1.0, 1.0, 1.0, 0.92])!
+        let activeColor = CGColor(colorSpace: space, components: [CGFloat(accent[0]), CGFloat(accent[1]), CGFloat(accent[2]), 1.0])!
+
+        let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
+        let colorKey = NSAttributedString.Key(kCTForegroundColorAttributeName as String)
+        let paragraphKey = NSAttributedString.Key(kCTParagraphStyleAttributeName as String)
 
         let attributed = NSMutableAttributedString()
         for (index, word) in cue.words.enumerated() {
             if index > 0 {
                 attributed.append(NSAttributedString(string: " ", attributes: [
-                    .font: font,
-                    .foregroundColor: NSColor(white: 1.0, alpha: 0.78),
-                    .paragraphStyle: paragraph,
+                    fontKey: font,
+                    colorKey: normalColor,
+                    paragraphKey: paragraph,
                 ]))
             }
-            let alpha: CGFloat = (index == activeWordIndex) ? 1.0 : 0.78
+            let color = (index == activeWordIndex) ? activeColor : normalColor
             attributed.append(NSAttributedString(string: word.text, attributes: [
-                .font: font,
-                .foregroundColor: NSColor(white: 1.0, alpha: alpha),
-                .paragraphStyle: paragraph,
+                fontKey: font,
+                colorKey: color,
+                paragraphKey: paragraph,
             ]))
         }
 
@@ -410,12 +686,28 @@ final class Compositor: NSObject, AVVideoCompositing {
         let pillHeight = textHeight + padY * 2
         let cornerRadius = 14 * k
         let bottomMargin = (54 * k).rounded()
-        let pillX = ((canvas.width - pillWidth) / 2).rounded()
-        let pillY = bottomMargin
+        var pillX = ((canvas.width - pillWidth) / 2).rounded()
+        var pillY = bottomMargin
+
+        if let overlayRect {
+            let avoidRect = overlayRect.insetBy(dx: -16 * k, dy: -16 * k)
+            let defaultRect = CGRect(x: pillX, y: pillY, width: pillWidth, height: pillHeight)
+            if defaultRect.intersects(avoidRect) {
+                let edgeMargin = (36 * k).rounded()
+                let overlayOnRight = overlayRect.midX >= canvas.width / 2
+                let openMinX = overlayOnRight ? edgeMargin : avoidRect.maxX
+                let openMaxX = overlayOnRight ? avoidRect.minX : canvas.width - edgeMargin
+                let openWidth = openMaxX - openMinX
+                if pillWidth <= openWidth {
+                    pillX = (openMinX + (openWidth - pillWidth) / 2).rounded()
+                } else {
+                    pillY = min(avoidRect.maxY.rounded(), max(bottomMargin, (canvas.height - pillHeight - edgeMargin).rounded()))
+                }
+            }
+        }
 
         let pixelWidth = max(1, Int(ceil(pillWidth)))
         let pixelHeight = max(1, Int(ceil(pillHeight)))
-        let space = CGColorSpace(name: CGColorSpace.sRGB)!
         guard let ctx = CGContext(
             data: nil,
             width: pixelWidth,
@@ -445,10 +737,79 @@ final class Compositor: NSObject, AVVideoCompositing {
         CTFrameDraw(ctFrame, ctx)
 
         guard let cgImage = ctx.makeImage() else { return CIImage.empty() }
-        let ciImage = CIImage(cgImage: cgImage)
+        let ciImage = CIImage(cgImage: cgImage, options: [.colorSpace: space])
             .transformed(by: CGAffineTransform(translationX: pillX, y: pillY))
         if captionImages.count > 48 { captionImages.removeAll(keepingCapacity: true) }
         captionImages[key] = ciImage
         return ciImage
+    }
+
+    // MARK: Watermark
+
+    private func watermarkImage(corner: BubbleCorner, margin: CGFloat, canvas: CGSize) -> CIImage? {
+        let clampedMargin = max(0, margin).rounded()
+        let key = WatermarkCacheKey(corner: corner, margin: clampedMargin, canvas: canvas)
+        Self.cacheLock.lock()
+        if let cached = Self.sharedWatermarkImages[key] {
+            Self.cacheLock.unlock()
+            return cached
+        }
+        Self.cacheLock.unlock()
+
+        guard let source = Self.watermarkSource, source.extent.height > 0 else { return nil }
+
+        let k = canvas.height / 1080
+        let targetHeight = max(20, (44 * k).rounded())
+        let scale = targetHeight / source.extent.height
+        let scaledRaw = source.applyingFilter("CILanczosScaleTransform", parameters: [
+            kCIInputScaleKey: scale,
+            kCIInputAspectRatioKey: 1.0,
+        ])
+        let badge = scaledRaw.transformed(by: CGAffineTransform(
+            translationX: -scaledRaw.extent.minX,
+            y: -scaledRaw.extent.minY
+        ))
+        let targetWidth = badge.extent.width
+        let actualHeight = badge.extent.height
+
+        let shadowPad = max(8, (14 * k).rounded())
+        let localSize = CGSize(
+            width: ceil(targetWidth + shadowPad * 2),
+            height: ceil(actualHeight + shadowPad * 2)
+        )
+        let localRect = CGRect(origin: .zero, size: localSize)
+        let clear = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)).cropped(to: localRect)
+        let badgeInLocal = badge.transformed(by: CGAffineTransform(translationX: shadowPad, y: shadowPad))
+        let shadow = badgeInLocal
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.40),
+            ])
+            .composited(over: clear)
+            .applyingGaussianBlur(sigma: 3.5 * k)
+            .transformed(by: CGAffineTransform(translationX: 0, y: -1.5 * k))
+            .cropped(to: localRect)
+
+        let combined = badgeInLocal.composited(over: shadow).cropped(to: localRect)
+        let rendered = Self.renderToBuffer(combined, size: localSize) ?? combined
+
+        let m = (clampedMargin * k).rounded()
+        let x = (corner == .topLeft || corner == .bottomLeft)
+            ? m - shadowPad
+            : canvas.width - m - targetWidth - shadowPad
+        let y = (corner == .bottomLeft || corner == .bottomRight)
+            ? m - shadowPad
+            : canvas.height - m - actualHeight - shadowPad
+
+        let result = rendered.transformed(by: CGAffineTransform(translationX: x.rounded(), y: y.rounded()))
+        Self.cacheLock.lock()
+        if Self.sharedWatermarkImages.count >= 16 {
+            Self.sharedWatermarkImages.removeAll(keepingCapacity: true)
+        }
+        Self.sharedWatermarkImages[key] = result
+        Self.cacheLock.unlock()
+        return result
     }
 }

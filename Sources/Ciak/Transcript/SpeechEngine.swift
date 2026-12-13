@@ -46,9 +46,9 @@ actor SpeechEngine {
 
     /// Frees the model if it has not been used for `idle` seconds.
     func unloadIfIdle(after idle: TimeInterval) async {
-        guard let manager, Date().timeIntervalSince(lastUse) >= idle else { return }
-        await manager.cleanup()
+        guard let toClean = manager, Date().timeIntervalSince(lastUse) >= idle else { return }
         self.manager = nil
+        await toClean.cleanup()
     }
 
     /// Downloads the model into the shared folder (about 600 MB).

@@ -32,22 +32,80 @@ final class Editor {
     /// Observed mirror of `VideoStyle.lastUsed` so style toggles update live before a project exists.
     private var defaultStyle: VideoStyle = VideoStyle.lastUsed
     var exportsHEVC = false
+    /// Keep the project's recorded clips on disk after an interactive export (opt-in cleanup).
+    var keepClipsAfterExport: Bool = UserDefaults.standard.object(forKey: "ciak.keepClipsAfterExport") as? Bool ?? true {
+        didSet {
+            guard keepClipsAfterExport != oldValue else { return }
+            UserDefaults.standard.set(keepClipsAfterExport, forKey: "ciak.keepClipsAfterExport")
+        }
+    }
+    /// Write a sibling `.srt` subtitle file alongside the exported MP4.
+    var exportSRT: Bool = UserDefaults.standard.object(forKey: "ciak.exportSRT") as? Bool ?? false {
+        didSet {
+            guard exportSRT != oldValue else { return }
+            UserDefaults.standard.set(exportSRT, forKey: "ciak.exportSRT")
+        }
+    }
+    /// Minimum pause length (seconds) highlighted in the transcript panel.
+    var minSilence: Double = (UserDefaults.standard.object(forKey: "ciak.minSilence") as? Double) ?? 0.7 {
+        didSet {
+            guard minSilence != oldValue else { return }
+            UserDefaults.standard.set(minSilence, forKey: "ciak.minSilence")
+        }
+    }
+    /// Transcript findings the user unticked ("<clip id>/<finding id>"), preserved across panel toggles.
+    var untickedFindings: Set<String> = []
     /// 0...1 while exporting, else nil.
     private(set) var exportProgress: Double?
-    private(set) var lastExport: URL?
+    /// Shown in the post-export banner until dismissed or replaced by a new recording/export.
+    var exportBanner: URL?
+
+    private struct CaptionCacheSignature: Equatable {
+        var projectID: UUID
+        var editedClips: [Clip]
+        var transcriptRevision: Int
+        var captionsEnabled: Bool
+    }
 
     /// Clip lists before each edit, newest last.
     @ObservationIgnored private var undoStack: [(clips: [Clip], date: Date)] = []
+    @ObservationIgnored private var redoStack: [(clips: [Clip], date: Date)] = []
     private(set) var canUndo = false
-    @ObservationIgnored private var keyMonitor: Any?
+    private(set) var canRedo = false
+    @ObservationIgnored private var loadedProjectID: UUID?
+    @ObservationIgnored private var cachedCaptionKey: CaptionCacheSignature?
+    @ObservationIgnored private var cachedCaptions: [CaptionCue] = []
+    @ObservationIgnored private var pendingStyleSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var styleSaveDirty = false
+    @ObservationIgnored private var pendingStyleProjectID: UUID?
+    @ObservationIgnored private var pendingStyleValue: VideoStyle?
+    @ObservationIgnored private nonisolated(unsafe) var keyMonitor: Any?
+    @ObservationIgnored private var exportTask: Task<Void, Never>?
+    /// Identifies the latest export task, so a cancelled one that ends late
+    /// does not clear a newer task.
+    @ObservationIgnored private var exportTaskID: UUID?
+    /// Bumped by every export run; only the latest run clears the progress.
+    @ObservationIgnored private var exportGeneration = 0
 
     init(state: AppState) {
         self.state = state
+        state.onWillChangeStore = { [weak self] in self?.flushPendingSave() }
         state.onProjectSaved = { [weak self] in self?.projectChanged() }
         state.onTakeDiscarded = { [weak self] fileName in
             guard let self else { return }
-            // Its file is gone, so no undo may bring it back.
-            undoStack = undoStack.map { ($0.clips.filter { $0.fileName != fileName }, $0.date) }
+            // Its file is gone, so neither undo nor redo may bring it back.
+            let currentClips = (self.state.project?.clips ?? []).filter { $0.fileName != fileName }
+            self.undoStack = self.pruneStack(self.undoStack, removing: fileName, currentClips: currentClips)
+            self.redoStack = self.pruneStack(self.redoStack, removing: fileName, currentClips: currentClips)
+            self.canUndo = !self.undoStack.isEmpty
+            self.canRedo = !self.redoStack.isEmpty
+            self.thumbnails.remove(fileName: fileName)
+        }
+    }
+
+    deinit {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
         }
     }
 
@@ -55,12 +113,21 @@ final class Editor {
     var selectedClips: [Clip] {
         (state.project?.editedClips ?? []).filter { selectedClipIDs.contains($0.id) }
     }
-    var selectedClip: Clip? { project?.clips.first { $0.id == selectedClipID } }
     var isRecording: Bool { state.phase == .recording }
     /// Edits are allowed whenever no clip is being recorded or exported.
     var canEdit: Bool { state.phase != .recording && state.phase != .starting && exportProgress == nil }
-    var showsProject: Bool { !isRecording && !showsCamera && !(project?.editedClips.isEmpty ?? true) }
+    var showsProject: Bool {
+        let liveCamera = showsCamera && state.mode.capturesCamera
+        return !isRecording && !liveCamera && !(project?.editedClips.isEmpty ?? true)
+    }
     var canTrimAtPlayhead: Bool { canEdit && showsProject && clipAtPlayhead() != nil }
+    var hasPendingTranscriptsForCaptions: Bool {
+        guard style.captionsEnabled, let project else { return false }
+        return TranscriptionService.shared.hasPendingJobs(
+            for: project.id,
+            clipFileNames: Set(project.editedClips.map(\.fileName))
+        )
+    }
 
     func toggleTranscript() {
         showsTranscript.toggle()
@@ -86,6 +153,9 @@ final class Editor {
         } else if command {
             if selectedClipIDs.contains(id) {
                 selectedClipIDs.remove(id)
+                if selectionAnchorID == id {
+                    selectionAnchorID = selectedClips.first?.id
+                }
             } else {
                 selectedClipIDs.insert(id)
                 selectionAnchorID = id
@@ -119,6 +189,7 @@ final class Editor {
     /// (recording stays as light as possible); both catch up once recording
     /// pauses or stops.
     func projectChanged() {
+        handleProjectChangeIfNeeded()
         guard let project = state.project else {
             clearSelection()
             player.clear()
@@ -131,35 +202,85 @@ final class Editor {
             selectionAnchorID = selectedClips.first?.id
         }
         if state.phase == .recording {
+            exportBanner = nil
             player.pause()  // its sound would leak into the microphone
             return
         }
-        for clip in project.clips { thumbnails.request(clip, url: state.store.clipURL(clip, in: project)) }
+        for clip in project.completeClips {
+            thumbnails.request(clip, url: state.store.clipURL(clip, in: project))
+        }
         refreshPreview()
+    }
+
+    private func handleProjectChangeIfNeeded() {
+        let currentID = state.project?.id
+        guard currentID != loadedProjectID else { return }
+        if styleSaveDirty, let pendingID = pendingStyleProjectID, pendingID == loadedProjectID {
+            let styleToSave = pendingStyleValue ?? defaultStyle
+            pendingStyleSaveTask?.cancel()
+            pendingStyleSaveTask = nil
+            styleSaveDirty = false
+            pendingStyleProjectID = nil
+            pendingStyleValue = nil
+            VideoStyle.lastUsed = styleToSave
+            if var previous = try? state.store.load(id: pendingID) {
+                previous.style = styleToSave
+                try? state.store.save(previous)
+            }
+        }
+        loadedProjectID = currentID
+        undoStack = []
+        redoStack = []
+        canUndo = false
+        canRedo = false
+        untickedFindings.removeAll()
+        cachedCaptionKey = nil
+        cachedCaptions = []
+        exportBanner = nil
+        clearSelection()
+        thumbnails.removeAll()
     }
 
     func refreshPreview() {
         guard let project = state.project, state.phase != .recording else { return }
         let cues: [CaptionCue]
         if project.style.captionsEnabled {
-            var transcripts: [String: ClipTranscript] = [:]
-            for clip in project.editedClips where transcripts[clip.fileName] == nil {
-                if let inMemory = TranscriptionService.shared.transcript(of: clip, in: project.id) {
-                    transcripts[clip.fileName] = inMemory
-                }
-            }
-            let missing = project.editedClips.filter { transcripts[$0.fileName] == nil }
-            if !missing.isEmpty {
-                let disk = CaptionBuilder.loadTranscripts(for: missing, projectFolder: state.store.folder(for: project.id))
-                for (fileName, transcript) in disk where transcripts[fileName] == nil {
-                    transcripts[fileName] = transcript
-                }
-            }
-            cues = CaptionBuilder.build(project: project, transcripts: transcripts)
+            cues = resolveCaptions(for: project)
         } else {
             cues = []
         }
         player.show(project: project, store: state.store, captions: cues)
+    }
+
+    private func resolveCaptions(for project: Project, includeWhenDisabled: Bool = false) -> [CaptionCue] {
+        guard project.style.captionsEnabled || includeWhenDisabled else { return [] }
+        let editedClips = project.editedClips
+        let key = CaptionCacheSignature(
+            projectID: project.id,
+            editedClips: editedClips,
+            transcriptRevision: TranscriptionService.shared.revision,
+            captionsEnabled: true
+        )
+        if cachedCaptionKey == key {
+            return cachedCaptions
+        }
+        var transcripts: [String: ClipTranscript] = [:]
+        for clip in editedClips where transcripts[clip.fileName] == nil {
+            if let inMemory = TranscriptionService.shared.transcript(of: clip, in: project.id) {
+                transcripts[clip.fileName] = inMemory
+            }
+        }
+        let missing = editedClips.filter { transcripts[$0.fileName] == nil }
+        if !missing.isEmpty {
+            let disk = CaptionBuilder.loadTranscripts(for: missing, projectFolder: state.store.folder(for: project.id))
+            for (fileName, transcript) in disk where transcripts[fileName] == nil {
+                transcripts[fileName] = transcript
+            }
+        }
+        let cues = CaptionBuilder.build(project: project, transcripts: transcripts)
+        cachedCaptionKey = key
+        cachedCaptions = cues
+        return cues
     }
 
     func refreshCaptionsIfNeeded() {
@@ -175,12 +296,16 @@ final class Editor {
         guard clips != project.clips else { return }
         undoStack.append((project.clips, Date()))
         if undoStack.count > 100 { undoStack.removeFirst() }
+        redoStack = []
         canUndo = true
+        canRedo = false
         state.updateProject { $0.clips = clips }
     }
 
     /// Changes the project's style (not undoable; it is a setting, not an edit).
+    /// Updates in-memory state and preview immediately, debouncing disk and UserDefaults writes.
     func editStyle(_ change: (inout VideoStyle) -> Void) {
+        guard exportProgress == nil else { return }
         guard let project = state.project else {
             var style = defaultStyle
             change(&style)
@@ -193,21 +318,76 @@ final class Editor {
         change(&style)
         guard style != project.style else { return }
         defaultStyle = style
-        VideoStyle.lastUsed = style
-        state.updateProject { $0.style = style }
+        state.project?.style = style
+        pendingStyleProjectID = project.id
+        pendingStyleValue = style
+        styleSaveDirty = true
+        refreshPreview()
+        scheduleDebouncedStyleSave()
+    }
+
+    private func scheduleDebouncedStyleSave() {
+        pendingStyleSaveTask?.cancel()
+        pendingStyleSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self else { return }
+            self.flushPendingSave()
+        }
+    }
+
+    /// Immediately persists any debounced style changes to UserDefaults and `project.json`.
+    func flushPendingSave() {
+        pendingStyleSaveTask?.cancel()
+        pendingStyleSaveTask = nil
+        guard styleSaveDirty else { return }
+        styleSaveDirty = false
+        let styleToSave = pendingStyleValue ?? defaultStyle
+        let targetProjectID = pendingStyleProjectID
+        pendingStyleProjectID = nil
+        pendingStyleValue = nil
+        VideoStyle.lastUsed = styleToSave
+        if let project = state.project, let targetProjectID, project.id == targetProjectID {
+            do {
+                try state.store.save(project)
+            } catch {
+                state.message = "Cannot save project: \(error.localizedDescription)"
+            }
+        } else if let targetProjectID, var previous = try? state.store.load(id: targetProjectID) {
+            previous.style = styleToSave
+            try? state.store.save(previous)
+        }
     }
 
     var style: VideoStyle { state.project?.style ?? defaultStyle }
 
     func undo() {
         guard canEdit, let last = undoStack.popLast(), let project = state.project else { return }
+        redoStack.append((project.clips, Date()))
+        if redoStack.count > 100 { redoStack.removeFirst() }
+        let restored = reconcileSnapshot(last, against: project)
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
+        state.updateProject { $0.clips = restored }
+    }
+
+    func redo() {
+        guard canEdit, let next = redoStack.popLast(), let project = state.project else { return }
+        undoStack.append((project.clips, Date()))
+        if undoStack.count > 100 { undoStack.removeFirst() }
+        let restored = reconcileSnapshot(next, against: project)
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
+        state.updateProject { $0.clips = restored }
+    }
+
+    private func reconcileSnapshot(_ snapshot: (clips: [Clip], date: Date), against project: Project) -> [Clip] {
         // The snapshot's edits, but each file's recording state as it is now:
         // a clip that was still finishing has completed since (or failed and
         // lost its file), so take status and duration from the current
         // entries of that file, and drop entries whose file is gone.
         let current = Dictionary(project.clips.map { ($0.fileName, ($0.status, $0.duration)) }, uniquingKeysWith: { a, _ in a })
         let folder = state.store.clipsFolder(for: project.id)
-        let restored: [Clip] = last.clips.compactMap { clip in
+        let restored: [Clip] = snapshot.clips.compactMap { clip in
             var clip = clip
             if let (status, duration) = current[clip.fileName] {
                 clip.status = status
@@ -218,11 +398,58 @@ final class Editor {
             }
             return clip
         }
-        // Keep clips recorded after that edit.
+        // Keep clips recorded after that snapshot.
         let known = Set(restored.map(\.id))
-        let newer = project.clips.filter { !known.contains($0.id) && $0.createdAt > last.date }
-        canUndo = !undoStack.isEmpty
-        state.updateProject { $0.clips = restored + newer }
+        let newer = project.clips.filter { !known.contains($0.id) && $0.createdAt > snapshot.date }
+        return restored + newer
+    }
+
+    private func pruneStack(
+        _ stack: [(clips: [Clip], date: Date)],
+        removing fileName: String,
+        currentClips: [Clip]
+    ) -> [(clips: [Clip], date: Date)] {
+        var pruned: [(clips: [Clip], date: Date)] = []
+        for entry in stack {
+            let filtered = entry.clips.filter { $0.fileName != fileName }
+            if pruned.last?.clips == filtered { continue }
+            pruned.append((filtered, entry.date))
+        }
+        while pruned.last?.clips == currentClips {
+            pruned.removeLast()
+        }
+        return pruned
+    }
+
+    /// Reorders `project.clips` so `id` lands at `targetIndex` among `editedClips`
+    /// while preserving any deleted or still-recording entries in place.
+    func moveClip(id: UUID, toEditedIndex targetIndex: Int) {
+        edit { clips in
+            let editedSlots = clips.indices.filter {
+                let clip = clips[$0]
+                return clip.status == .complete && !clip.isDeleted && clip.editedDuration > 0
+            }
+            guard editedSlots.count > 1 else { return }
+            var edited = editedSlots.map { clips[$0] }
+            guard let fromIndex = edited.firstIndex(where: { $0.id == id }) else { return }
+            let clamped = max(0, min(targetIndex, edited.count - 1))
+            guard clamped != fromIndex else { return }
+            let moved = edited.remove(at: fromIndex)
+            edited.insert(moved, at: clamped)
+            for (slot, clip) in zip(editedSlots, edited) {
+                clips[slot] = clip
+            }
+        }
+    }
+
+    /// Moves a single selected clip left (`-1`) or right (`+1`) in `editedClips`.
+    func moveSelectedClip(by delta: Int) {
+        guard canEdit, delta != 0, selectedClipIDs.count == 1, let id = selectedClipIDs.first,
+              let edited = state.project?.editedClips,
+              let currentIndex = edited.firstIndex(where: { $0.id == id }) else { return }
+        let targetIndex = currentIndex + delta
+        guard edited.indices.contains(targetIndex) else { return }
+        moveClip(id: id, toEditedIndex: targetIndex)
     }
 
     /// The clip under the playhead and the playhead's offset into it.
@@ -257,14 +484,17 @@ final class Editor {
 
     /// Splits the clip under the playhead into two entries of the same file.
     func splitAtPlayhead() {
-        guard let (clip, offset) = clipAtPlayhead() else { return }
+        guard canEdit, let (clip, offset) = clipAtPlayhead() else { return }
         let at = clip.sourceTime(atEditedOffset: offset)
         guard at - clip.trimIn > Clip.minimumPiece, clip.playEnd - at > Clip.minimumPiece else { return }
         var first = clip
         first.trimOut = at
+        first.cuts = first.cuts.filter { $0.end > first.trimIn && $0.start < first.playEnd }
         var second = clip
         second.id = UUID()
         second.trimIn = at
+        second.cuts = second.cuts.filter { $0.end > second.trimIn && $0.start < second.playEnd }
+        guard first.editedDuration >= Clip.minimumPiece, second.editedDuration >= Clip.minimumPiece else { return }
         edit { clips in
             guard let index = clips.firstIndex(where: { $0.id == clip.id }) else { return }
             clips[index] = first
@@ -282,6 +512,7 @@ final class Editor {
         let at = clip.sourceTime(atEditedOffset: offset)
         var trimmed = clip
         if keepAfter { trimmed.trimIn = at } else { trimmed.trimOut = at }
+        trimmed.cuts = trimmed.cuts.filter { $0.end > trimmed.trimIn && $0.start < trimmed.playEnd }
         let kept = keepAfter ? clip.playEnd - at : at - clip.trimIn
         let removed = keepAfter ? at - clip.trimIn : clip.playEnd - at
         guard removed >= Clip.minimumPiece, kept >= Clip.minimumPiece, trimmed.editedDuration >= Clip.minimumPiece else { return }
@@ -345,24 +576,70 @@ final class Editor {
         }
     }
 
+    /// Restores a single previously cut silence/filler range on a clip, leaving
+    /// all other cuts intact (undoable).
+    func restoreCut(clipID: UUID, range: ClipRange) {
+        edit { clips in
+            guard let index = clips.firstIndex(where: { $0.id == clipID }) else { return }
+            clips[index].cuts.removeAll { cut in
+                cut.end > range.start + 0.001 && cut.start < range.end - 0.001
+            }
+        }
+    }
+
+    /// Restores all cuts on a clip (undoable).
+    func clearAllCuts(clipID: UUID) {
+        edit { clips in
+            guard let index = clips.firstIndex(where: { $0.id == clipID }), !clips[index].cuts.isEmpty else { return }
+            clips[index].cuts.removeAll()
+        }
+    }
+
     // MARK: Keyboard
 
     /// Space plays or pauses, Delete removes the selected clip, S splits at
-    /// the playhead, Command-Z undoes. Ignored while typing in a text field.
+    /// the playhead, Command-Z undoes, Command-Shift-Z redoes. Ignored in modals,
+    /// sheets, popovers, secondary windows, or while interacting with text/slider/menu controls.
     func installKeyboardShortcuts() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, NSApp.keyWindow?.firstResponder as? NSText == nil else { return event }
-            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            let code = event.keyCode
-            return MainActor.assumeIsolated { self.handleKey(code: code, key: key, modifiers: modifiers) } ? nil : event
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self,
+                      NSApp.modalWindow == nil,
+                      let window = event.window,
+                      window == NSApp.mainWindow,
+                      window.attachedSheet == nil else {
+                    return false
+                }
+                let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                let code = event.keyCode
+                if let responder = window.firstResponder {
+                    if responder is NSText { return false }
+                    if responder is NSSlider {
+                        // Let the slider handle navigation keys; editor shortcuts still work.
+                        let sliderCodes: Set<UInt16> = [115, 116, 119, 121, 123, 124, 125, 126]
+                        if sliderCodes.contains(code) { return false }
+                    }
+                    if responder is NSPopUpButton {
+                        // Let the popup button handle Space, Return/Enter, and arrow keys.
+                        let popupCodes: Set<UInt16> = [36, 49, 76, 123, 124, 125, 126]
+                        if popupCodes.contains(code) { return false }
+                    }
+                }
+                return self.handleKey(code: code, key: key, modifiers: modifiers)
+            }
+            return handled ? nil : event
         }
     }
 
     func handleKey(code: UInt16, key: String, modifiers: NSEvent.ModifierFlags) -> Bool {
         let modifiers = modifiers.intersection([.command, .option, .control, .shift])
         let key = key.lowercased()
+        if modifiers == [.command, .shift], key == "z" {
+            redo()
+            return true
+        }
         if modifiers == .command {
             if key == "z" {
                 undo()
@@ -370,6 +647,17 @@ final class Editor {
             }
             if key == "a", canEdit, !(state.project?.editedClips.isEmpty ?? true) {
                 selectAllClips()
+                return true
+            }
+            return false
+        }
+        if modifiers == .option, canEdit, selectedClipIDs.count == 1 {
+            if code == 123 {
+                moveSelectedClip(by: -1)
+                return true
+            }
+            if code == 124 {
+                moveSelectedClip(by: 1)
                 return true
             }
             return false
@@ -394,6 +682,7 @@ final class Editor {
             deleteSelected()
             return true
         case 53:  // escape
+            guard !selectedClipIDs.isEmpty else { return false }
             clearSelection()
             return true
         case 123:  // left arrow
@@ -435,7 +724,8 @@ final class Editor {
                 editStyle { $0.captionsEnabled.toggle() }
                 return true
             case "v":
-                if state.mode.capturesCamera { showsCamera.toggle() }
+                guard state.mode.capturesCamera, !(state.project?.editedClips.isEmpty ?? true) else { return false }
+                showsCamera.toggle()
                 return true
             default:
                 return false
@@ -449,8 +739,8 @@ final class Editor {
         (state.phase == .idle || state.phase == .paused) && exportProgress == nil && !(project?.editedClips.isEmpty ?? true)
     }
 
-    /// Asks where to save, exports, and on success deletes the project's
-    /// clips (only the exported video remains) and starts a fresh project.
+    /// Asks where to save, exports, and deletes the project's clips only if
+    /// the user opted out of `keepClipsAfterExport`.
     func export() {
         guard canExport, let project else { return }
         player.pause()
@@ -460,45 +750,168 @@ final class Editor {
         panel.directoryURL = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task { await export(to: url) }
+        let deleteAfter = !keepClipsAfterExport
+        exportTask?.cancel()
+        let taskID = UUID()
+        exportTaskID = taskID
+        exportTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.export(to: url, deleteProject: deleteAfter)
+            if self.exportTaskID == taskID {
+                self.exportTask = nil
+                self.exportTaskID = nil
+            }
+        }
+    }
+
+    /// Cancels an active export, resets progress, and optionally resumes live capture.
+    func cancelExport(resumeCapture: Bool = true) {
+        guard exportProgress != nil || exportTask != nil else { return }
+        exportTask?.cancel()
+        exportProgress = nil
+        let isSelfTest = CommandLine.arguments.contains { $0.hasPrefix("--selftest") }
+        if resumeCapture && !isSelfTest {
+            Task { await state.setCapturePausedForExport(false) }
+        }
+    }
+
+    /// Waits briefly for a cancelled export task to finish cleaning up its temporary file.
+    func waitForExportCleanup() async {
+        await exportTask?.value
     }
 
     /// Returns the export's duration in seconds, or nil if it failed (the
     /// project is then kept).
     @discardableResult
     func export(to url: URL, deleteProject: Bool = true) async -> Double? {
-        if state.phase == .paused { state.stop() }
-        while state.finishingCount > 0 { try? await Task.sleep(for: .milliseconds(50)) }
-        guard let project = state.project else { return nil }
+        guard exportProgress == nil, state.phase == .idle || state.phase == .paused else { return nil }
+        flushPendingSave()
+        exportBanner = nil
         player.pause()
+        exportGeneration += 1
+        let generation = exportGeneration
         exportProgress = 0
-        defer { exportProgress = nil }
-        let start = Date()
-        do {
-            let video = try await EditedVideo.build(clips: project.editedClips, folder: state.store.clipsFolder(for: project.id))
-            try await Exporter.export(video, style: project.style, to: url, hevc: exportsHEVC) { [weak self] progress in
-                self?.exportProgress = progress
+        state.isExporting = true
+        defer {
+            // A cancelled run ending after a newer one started leaves it alone.
+            if exportGeneration == generation {
+                exportProgress = nil
+                state.isExporting = false
             }
+        }
+
+        if state.phase == .paused { state.stop() }
+        let finishDeadline = ContinuousClock.now + .seconds(15)
+        while state.finishingCount > 0 && ContinuousClock.now < finishDeadline {
+            if Task.isCancelled { return nil }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard !Task.isCancelled else { return nil }
+        guard state.finishingCount == 0 else {
+            state.message = "Timed out waiting for recorded clips to finish saving."
+            return nil
+        }
+        guard let project = state.project, !project.editedClips.isEmpty else { return nil }
+
+        let isSelfTest = CommandLine.arguments.contains { $0.hasPrefix("--selftest") }
+        if !isSelfTest {
+            await state.setCapturePausedForExport(true)
+        }
+        defer {
+            if !isSelfTest && !Task.isCancelled {
+                Task { await state.setCapturePausedForExport(false) }
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+
+        let needsTranscripts = project.style.captionsEnabled || exportSRT
+        if needsTranscripts {
+            TranscriptionService.shared.load(project: project, store: state.store)
+            let clipNames = Set(project.editedClips.map(\.fileName))
+            if TranscriptionService.shared.hasPendingJobs(for: project.id, clipFileNames: clipNames) {
+                let waitingMessage = "Waiting for captions to finish transcribing…"
+                state.message = waitingMessage
+                let deadline = Date().addingTimeInterval(15)
+                while TranscriptionService.shared.hasPendingJobs(for: project.id, clipFileNames: clipNames),
+                      Date() < deadline,
+                      !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                if state.message == waitingMessage {
+                    state.message = nil
+                }
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+
+        guard let currentProject = state.project, currentProject.id == project.id,
+              !currentProject.editedClips.isEmpty else { return nil }
+        let exportStore = state.store
+        let resolvedCues = resolveCaptions(for: currentProject, includeWhenDisabled: exportSRT)
+        let missingTranscripts: Bool
+        if needsTranscripts {
+            let folder = state.store.folder(for: currentProject.id)
+            let diskTranscripts = CaptionBuilder.loadTranscripts(for: currentProject.editedClips, projectFolder: folder)
+            missingTranscripts = currentProject.editedClips.contains { clip in
+                TranscriptionService.shared.transcript(of: clip, in: currentProject.id) == nil
+                    && diskTranscripts[clip.fileName] == nil
+            }
+        } else {
+            missingTranscripts = false
+        }
+
+        let start = Date()
+        var exportNotice: String?
+        do {
+            try Task.checkCancellation()
+            let video = try await EditedVideo.build(clips: currentProject.editedClips, folder: state.store.clipsFolder(for: currentProject.id))
+            try Task.checkCancellation()
+            exportNotice = try await Exporter.export(
+                video,
+                style: currentProject.style,
+                captions: resolvedCues,
+                to: url,
+                hevc: exportsHEVC,
+                exportSRT: exportSRT
+            ) { [weak self] progress in
+                if self?.exportProgress != nil, self?.exportGeneration == generation {
+                    self?.exportProgress = progress
+                }
+            }
+        } catch is CancellationError {
+            return nil
         } catch {
-            state.message = "Export failed: \(error.localizedDescription) Your clips are kept."
+            if Task.isCancelled { return nil }
+            let nsError = error as NSError
+            let detail = [nsError.localizedDescription, nsError.localizedFailureReason].compactMap { $0 }.joined(separator: " — ")
+            state.message = "Export failed (\(nsError.domain) \(nsError.code)): \(detail) Your clips are kept."
             return nil
         }
         let seconds = Date().timeIntervalSince(start)
-        lastExport = url
         state.message = nil
         if deleteProject {
             do {
-                try state.deleteProject()
-                projectChanged()
-                undoStack = []
-                canUndo = false
-                clearSelection()
-                showsCamera = false
+                try state.deleteExportedProject(id: currentProject.id, store: exportStore)
+                if state.project == nil {
+                    projectChanged()
+                    showsCamera = false
+                }
             } catch {
                 state.message = "Exported, but the recording files could not be deleted: \(error.localizedDescription)"
             }
         }
+        if missingTranscripts && state.message == nil {
+            state.message = "Exported without captions (transcript not ready)."
+        }
+        if let exportNotice, state.message == nil {
+            state.message = exportNotice
+        }
+        exportBanner = url
         return seconds
+    }
+
+    private var backgroundsFolder: URL {
+        ProjectStore.appSupportFolder.appendingPathComponent("Backgrounds", isDirectory: true)
     }
 
     /// Lets the user pick a background picture; it is copied next to the
@@ -507,14 +920,71 @@ final class Editor {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
         guard panel.runModal() == .OK, let source = panel.url else { return }
-        let folder = ProjectStore.defaultRoot.deletingLastPathComponent().appendingPathComponent("Backgrounds", isDirectory: true)
+        let folder = backgroundsFolder
         let target = folder.appendingPathComponent(UUID().uuidString + "-" + source.lastPathComponent)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: source, to: target)
             editStyle { $0.backgroundImagePath = target.path }
+            flushPendingSave()
+            pruneUnusedBackgroundImages()
         } catch {
             state.message = "Cannot use that picture: \(error.localizedDescription)"
+        }
+    }
+
+    /// Clears the chosen background image and prunes unreferenced files from `Backgrounds/`.
+    func removeBackgroundImage() {
+        editStyle { $0.backgroundImagePath = nil }
+        flushPendingSave()
+        pruneUnusedBackgroundImages()
+    }
+
+    /// Deletes pictures in `Backgrounds/` only when no project it can read
+    /// uses them, the last used style does not, and they are older than 30
+    /// days (a project in a previously used folder or on an unplugged drive
+    /// may still need them). Skips pruning if any projects folder cannot be
+    /// listed or any project cannot be decoded.
+    private func pruneUnusedBackgroundImages() {
+        let fm = FileManager.default
+        let folder = backgroundsFolder
+        let dateKeys: Set<URLResourceKey> = [.contentModificationDateKey, .creationDateKey, .attributeModificationDateKey]
+        guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(dateKeys)) else { return }
+        var referenced = Set<String>()
+        func keep(_ path: String?) {
+            guard let path, !path.isEmpty else { return }
+            referenced.insert(URL(fileURLWithPath: path).standardizedFileURL.path)
+        }
+        keep(VideoStyle.lastUsed.backgroundImagePath)
+        keep(defaultStyle.backgroundImagePath)
+        keep(state.project?.style.backgroundImagePath)
+        var roots: [URL] = [state.store.root, ProjectStore.standardRoot]
+        if let customRoot = ProjectStore.customRoot {
+            roots.append(customRoot)
+        }
+        var visitedRoots = Set<String>()
+        for root in roots {
+            let rootPath = root.standardizedFileURL.path
+            guard visitedRoots.insert(rootPath).inserted else { continue }
+            // The default folder may simply not exist yet; any other root
+            // that cannot be listed (e.g. an unmounted drive) stops pruning.
+            if root == ProjectStore.standardRoot, !fm.fileExists(atPath: root.path) { continue }
+            guard let folders = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+            let store = ProjectStore(root: root)
+            for projectFolder in folders {
+                guard let id = UUID(uuidString: projectFolder.lastPathComponent),
+                      fm.fileExists(atPath: projectFolder.appendingPathComponent("project.json").path) else { continue }
+                guard let project = try? store.load(id: id) else { return }
+                keep(project.style.backgroundImagePath)
+            }
+        }
+        let cutoff = Date().addingTimeInterval(-30 * 24 * 3600)
+        for file in files where !referenced.contains(file.standardizedFileURL.path) {
+            guard let values = try? file.resourceValues(forKeys: dateKeys) else { continue }
+            let newest = [values.contentModificationDate, values.creationDate, values.attributeModificationDate]
+                .compactMap { $0 }.max()
+            guard let newest, newest < cutoff else { continue }
+            try? fm.removeItem(at: file)
         }
     }
 }

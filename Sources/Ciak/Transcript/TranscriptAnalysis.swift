@@ -30,14 +30,92 @@ struct AnalysisSettings: Hashable {
 }
 
 enum TranscriptAnalysis {
+    private struct ThresholdKey: Hashable {
+        var clipFileName: String
+        var createdAt: Date
+        var duration: Double
+        var energyStep: Double
+        var energyCount: Int
+        var wordCount: Int
+    }
+
+    private struct FindingsKey: Hashable {
+        var clipFileName: String
+        var createdAt: Date
+        var duration: Double
+        var text: String
+        var settings: AnalysisSettings
+    }
+
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var thresholds: [ThresholdKey: Float?] = [:]
+        private var findings: [FindingsKey: [TranscriptFinding]] = [:]
+
+        func threshold(for key: ThresholdKey, compute: () -> Float?) -> Float? {
+            lock.lock()
+            if let cached = thresholds[key] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+            let value = compute()
+            lock.lock()
+            if thresholds.count >= 64 { thresholds.removeAll(keepingCapacity: true) }
+            thresholds[key] = value
+            lock.unlock()
+            return value
+        }
+
+        func findings(for key: FindingsKey, compute: () -> [TranscriptFinding]) -> [TranscriptFinding] {
+            lock.lock()
+            if let cached = findings[key] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+            let value = compute()
+            lock.lock()
+            if findings.count >= 128 { findings.removeAll(keepingCapacity: true) }
+            findings[key] = value
+            lock.unlock()
+            return value
+        }
+    }
+
+    private static let cache = Cache()
+
     static func findings(in transcript: ClipTranscript, settings: AnalysisSettings = AnalysisSettings()) -> [TranscriptFinding] {
-        let threshold = quietThreshold(words: transcript.words, energy: transcript.energy, energyStep: transcript.energyStep)
-        let words = threshold.map { trimmed(transcript.words, energy: transcript.energy, step: transcript.energyStep, below: $0) }
-            ?? transcript.words
-        let silences = silences(words: words, duration: transcript.duration, energy: transcript.energy,
-                                energyStep: transcript.energyStep, threshold: threshold, settings: settings)
-        return (silences + fillers(words: words, duration: transcript.duration, settings: settings))
-            .sorted { $0.start < $1.start }
+        cachedFindings(for: transcript, settings: settings)
+    }
+
+    static func cachedFindings(for transcript: ClipTranscript, settings: AnalysisSettings = AnalysisSettings()) -> [TranscriptFinding] {
+        let findingsKey = FindingsKey(
+            clipFileName: transcript.clipFileName,
+            createdAt: transcript.createdAt,
+            duration: transcript.duration,
+            text: transcript.text,
+            settings: settings
+        )
+        return cache.findings(for: findingsKey) {
+            let thresholdKey = ThresholdKey(
+                clipFileName: transcript.clipFileName,
+                createdAt: transcript.createdAt,
+                duration: transcript.duration,
+                energyStep: transcript.energyStep,
+                energyCount: transcript.energy.count,
+                wordCount: transcript.words.count
+            )
+            let threshold = cache.threshold(for: thresholdKey) {
+                quietThreshold(words: transcript.words, energy: transcript.energy, energyStep: transcript.energyStep)
+            }
+            let words = threshold.map { trimmed(transcript.words, energy: transcript.energy, step: transcript.energyStep, below: $0) }
+                ?? transcript.words
+            let silences = silences(words: words, duration: transcript.duration, energy: transcript.energy,
+                                    energyStep: transcript.energyStep, threshold: threshold, settings: settings)
+            return (silences + fillers(words: words, duration: transcript.duration, settings: settings))
+                .sorted { $0.start < $1.start }
+        }
     }
 
     /// Word times shrunk to their loud part. The model's timings come in

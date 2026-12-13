@@ -98,8 +98,9 @@ struct SelfTest {
 
 /// Editor checks; each writes `selftest.log` next to the projects and quits.
 ///
-/// `--selftest-export --selftest-out=<dir>`: records two Face + Screen clips
-/// (3 s each, with a pause), splits clip 1 in the middle (first half Face
+/// `--selftest-export --selftest-out=<dir>`: from a fixed style (captions on,
+/// 1.2x default speed; the user's saved style is put back on exit), records two
+/// Face + Screen clips (3 s each, with a pause), splits clip 1 in the middle (first half Face
 /// layout), cuts 0.5 s from its second half, plays clip 2 at 1.5x, uses
 /// Screen + face as the project layout, exports `<dir>/export.mp4`, checks
 /// its duration, size and audio, saves three frames as PNGs, and deletes
@@ -214,13 +215,36 @@ struct EditorSelfTest {
         editor.clearSelection()
     }
 
+    /// Makes new projects start from `style` instead of the user's saved one, so
+    /// the results don't depend on it. Call the returned closure on exit: it puts
+    /// the user's saved style back byte for byte.
+    private func useStyle(_ style: VideoStyle) -> () -> Void {
+        let saved = UserDefaults.standard.data(forKey: VideoStyle.lastUsedKey)
+        VideoStyle.lastUsed = style
+        return { [editor] in
+            // A pending debounced style save would otherwise land after the restore.
+            editor.flushPendingSave()
+            if let saved {
+                UserDefaults.standard.set(saved, forKey: VideoStyle.lastUsedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: VideoStyle.lastUsedKey)
+            }
+        }
+    }
+
     private func waitForPreview() async {
         for _ in 0..<100 where editor.player.duration == 0 { try? await Task.sleep(for: .milliseconds(50)) }
     }
 
     func runExport() async {
         let log = Log()
-        defer { log.write(); NSApp.terminate(nil) }
+        // A fixed style: captions burned in, and every clip sped up (retimed audio is
+        // where composition rounding bugs show up).
+        var testStyle = VideoStyle()
+        testStyle.captionsEnabled = true
+        testStyle.defaultSpeed = 1.2
+        let restoreStyle = useStyle(testStyle)
+        defer { restoreStyle(); log.write(); NSApp.terminate(nil) }
         try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         guard await recordTwoClips(seconds: 3, log: log) else { return }
         await checkUndoAndDiscard(log: log)
@@ -253,6 +277,13 @@ struct EditorSelfTest {
         var t = 0.0
         for clip in edited { starts.append(t + clip.editedDuration / 2); t += clip.editedDuration }
         log.note("expected duration: \(String(format: "%.3f", expected)) s")
+        // Instructions ending even a nanosecond early fail the export ("The video could not be composed").
+        if let current = state.project,
+           let video = try? await EditedVideo.build(clips: current.editedClips, folder: state.store.clipsFolder(for: current.id)) {
+            let end = video.videoComposition(style: current.style).instructions.last?.timeRange.end ?? .zero
+            let covered = CMTimeCompare(end, video.composition.duration) >= 0
+            log.note("\(covered ? "OK" : "FAIL"): drawing instructions reach the end (\(end.value)/\(end.timescale) vs composition \(video.composition.duration.value)/\(video.composition.duration.timescale))")
+        }
 
         let url = output.appendingPathComponent("export.mp4")
         let folder = state.store.folder(for: project.id)
@@ -331,10 +362,12 @@ struct EditorSelfTest {
 
     func runVisual() async {
         let log = Log()
-        let savedStyle = VideoStyle.lastUsed
+        // Start from the default style, not the user's saved one (restored on exit):
+        // e.g. a saved default speed of 1.2x would retime the clips and shift every timed check.
+        let restoreStyle = useStyle(VideoStyle())
         let savedShowsTranscript = editor.showsTranscript
         defer {
-            VideoStyle.lastUsed = savedStyle
+            restoreStyle()
             if editor.showsTranscript != savedShowsTranscript { editor.toggleTranscript() }
             log.write()
             NSApp.terminate(nil)
@@ -468,6 +501,16 @@ struct EditorSelfTest {
             check(state.project?.editedClips.allSatisfy { $0.speed == 1.5 } == true, "batch speed applies to all selected clips")
             editor.undo()
             check(state.project?.editedClips.allSatisfy { $0.speed == 1.0 } == true, "single undo reverts batch speed")
+            check(editor.handleKey(code: 6, key: "z", modifiers: [.command, .shift]), "shortcut Cmd+Shift+Z triggers redo")
+            check(state.project?.editedClips.allSatisfy { $0.speed == 1.5 } == true, "redo restores batch speed")
+            editor.undo()
+
+            // Test clip reordering + single-step undo
+            let firstID = state.project!.editedClips[0].id
+            editor.moveClip(id: firstID, toEditedIndex: 2)
+            check(state.project?.editedClips.last?.id == firstID, "moveClip reorders clip 1 to end")
+            editor.undo()
+            check(state.project?.editedClips.first?.id == firstID, "undo restores clip order")
 
             // Test unselected playhead trim via single-key shortcut Q
             editor.clearSelection()
@@ -499,11 +542,35 @@ struct EditorSelfTest {
                 let cropOff = CaptureSources.menuBarCrop(for: displayID, in: shareable, options: opts)
                 let cropOn = CaptureSources.menuBarCrop(for: displayID, in: shareable, options: ScreenCaptureOptions())
                 check(cropOff >= 20 && cropOn == 0, "menu bar crop active when off (\(Int(cropOff)) pt) and 0 when on")
+                let appIDs = Set(shareable.applications.map(\.bundleIdentifier))
+                // Control Center is only listed on some macOS setups; the Dock always is.
+                check(appIDs.contains("com.apple.dock"),
+                      "shareableContent includes the Dock for exclusion (\(appIDs.filter { $0.contains("dock") || $0.contains("controlcenter") || $0.contains("notification") }.sorted()))")
             }
             check(VideoStyle().mirrorCamera == true, "mirrorCamera defaults to true for new users")
+            check(VideoStyle().watermarkCorner == .bottomLeft, "watermarkCorner defaults to bottomLeft")
+            let legacy = try? JSONDecoder().decode(VideoStyle.self, from: Data(#"{"layout":"sideBySideReversed"}"#.utf8))
+            let legacyGeometry = legacy.map { FrameGeometry(layout: $0.layout, canvas: EditedVideo.canvas, style: $0, screenSize: nil) }
+            check(legacy?.layout == .sideBySide && legacy?.swapSides == true
+                  && (legacyGeometry?.cameraRect?.minX ?? 1) < (legacyGeometry?.screenRect?.minX ?? 0),
+                  "old Face + screen layout opens as Side by side, camera on the left")
             editor.editStyle { $0.mirrorCamera = false }
+            editor.flushPendingSave()
             check(VideoStyle.lastUsed.mirrorCamera == false, "mirrorCamera change persists in VideoStyle.lastUsed")
             editor.editStyle { $0.mirrorCamera = true }
+            editor.flushPendingSave()
+
+            // Test inline word edit, revision increment, SRT formatting, and project listing
+            let revBefore = TranscriptionService.shared.revision
+            TranscriptionService.shared.updateWord(at: 2, to: "Gild!", clipFileName: c1.fileName, projectID: project.id, projectFolder: projectFolder)
+            let updatedText = TranscriptionService.shared.transcript(of: c1, in: project.id)?.text ?? ""
+            check(TranscriptionService.shared.revision > revBefore && updatedText.contains("Gild!"),
+                  "inline word edit updates transcript and bumps revision")
+            let testCues = CaptionBuilder.build(project: state.project!, transcripts: [c1.fileName: TranscriptionService.shared.transcript(of: c1, in: project.id)!])
+            let srt = CaptionBuilder.formatSRT(testCues)
+            check(srt.contains("1\n") && srt.contains(" --> ") && srt.contains("Gild!"),
+                  "CaptionBuilder.formatSRT outputs valid SRT")
+            check(!state.availableProjects().isEmpty, "availableProjects lists active project")
         }
 
         // Undo back to clean 2 clips, turn captions ON, set crisp light backdrop so shadow & captions pop.
@@ -550,8 +617,9 @@ struct EditorSelfTest {
         if !editor.showsTranscript { editor.toggleTranscript() }
         editor.clearSelection()
         editor.editStyle {
-            $0.layout = .sideBySideReversed
-            $0.background = "sage"
+            $0.layout = .sideBySide
+            $0.swapSides = true
+            $0.background = "emerald"
         }
         let clip2Mid = (state.project?.editedClips.first?.editedDuration ?? 3.0) + 1.1
         editor.player.seek(to: clip2Mid)
@@ -564,7 +632,7 @@ struct EditorSelfTest {
             let folder = state.store.clipsFolder(for: proj.id)
             if let video = try? await EditedVideo.build(clips: proj.editedClips, folder: folder) {
                 let cues = CaptionBuilder.build(project: proj, transcripts: [c1.fileName: t1, c2.fileName: t2])
-                let layoutsToRender: [ClipLayout] = [.screenWithFace, .screenWithCard, .sideBySideReversed, .splitFiftyFifty, .faceFramed, .faceWithScreen]
+                let layoutsToRender: [ClipLayout] = [.screenWithFace, .screenWithCard, .sideBySide, .splitFiftyFifty, .faceFramed, .faceWithScreen]
                 for layout in layoutsToRender {
                     var style = proj.style
                     style.layout = layout

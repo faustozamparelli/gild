@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import Observation
 import ScreenCaptureKit
@@ -14,14 +15,28 @@ final class AppState {
         case paused    // between clips of one recording session
     }
 
+    private static let selectedMicrophoneDefaultsKey = "ciak.selectedMicrophoneID"
+
     var phase: Phase = .starting {
         didSet { if phase != oldValue { setSilenceTimer(running: phase == .recording) } }
     }
+    private(set) var isCaptureReady = false
     var mode: RecordingMode = .faceAndScreen
     var screenChoices: [ScreenChoice] = []
     var selectedScreenID: String?
     var cameras: [AVCaptureDevice] = []
     var selectedCameraID: String?
+    var microphones: [AVCaptureDevice] = []
+    var selectedMicrophoneID: String? = UserDefaults.standard.string(forKey: "ciak.selectedMicrophoneID") {
+        didSet {
+            guard selectedMicrophoneID != oldValue else { return }
+            if let id = selectedMicrophoneID {
+                UserDefaults.standard.set(id, forKey: Self.selectedMicrophoneDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.selectedMicrophoneDefaultsKey)
+            }
+        }
+    }
     var captureOptions: ScreenCaptureOptions = ScreenCaptureOptions.load()
     var project: Project?
     /// Wall-clock start of the clip being recorded (for the elapsed timer).
@@ -33,15 +48,20 @@ final class AppState {
     @ObservationIgnored private(set) var micLevel = AudioLevel()
     @ObservationIgnored var onMicLevel: ((AudioLevel) -> Void)?
     @ObservationIgnored private var silenceTimer: Timer?
+    @ObservationIgnored private var permissionWarning: String?
     var message: String?
 
     @ObservationIgnored let engine = CaptureEngine()
-    @ObservationIgnored let store = ProjectStore()
+    var store = ProjectStore()
     @ObservationIgnored private var content: SCShareableContent?
     @ObservationIgnored private var recordingClipID: UUID?
     @ObservationIgnored private var clipStartHost: Double = 0
     /// Clips whose file is still being finished.
     @ObservationIgnored private(set) var finishingCount = 0
+    /// Set by the editor while an export runs (switching or deleting projects is blocked).
+    @ObservationIgnored var isExporting = false
+    /// Called immediately before `store` is swapped to another projects root.
+    @ObservationIgnored var onWillChangeStore: (() -> Void)?
     /// Called after every save of the project (clips added, finished, edited).
     @ObservationIgnored var onProjectSaved: (() -> Void)?
     /// Called with the file name of a take deleted by "Discard last".
@@ -64,9 +84,10 @@ final class AppState {
         let camera = await AVCaptureDevice.requestAccess(for: .video)
         let microphone = await AVCaptureDevice.requestAccess(for: .audio)
         let screen = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
-        if !screen { message = CaptureError.permission("screen recording").localizedDescription }
-        else if !camera { message = CaptureError.permission("camera").localizedDescription }
-        else if !microphone { message = CaptureError.permission("microphone").localizedDescription }
+        if !screen { permissionWarning = CaptureError.permission("screen recording").localizedDescription }
+        else if !camera { permissionWarning = CaptureError.permission("camera").localizedDescription }
+        else if !microphone { permissionWarning = CaptureError.permission("microphone").localizedDescription }
+        if let permissionWarning { message = permissionWarning }
 
         if let recent = store.mostRecent() {
             project = await store.recover(recent)
@@ -84,11 +105,17 @@ final class AppState {
                 selectedScreenID = screenChoices.first?.id
             }
         } catch {
-            message = "Cannot list screens: \(error.localizedDescription)"
+            if message == nil {
+                message = "Cannot list screens: \(error.localizedDescription)"
+            }
         }
         cameras = CaptureSources.cameras()
         if selectedCameraID == nil || !cameras.contains(where: { $0.uniqueID == selectedCameraID }) {
             selectedCameraID = cameras.first?.uniqueID
+        }
+        microphones = CaptureSources.microphones()
+        if selectedMicrophoneID == nil || !microphones.contains(where: { $0.uniqueID == selectedMicrophoneID }) {
+            selectedMicrophoneID = microphones.first?.uniqueID
         }
     }
 
@@ -121,41 +148,80 @@ final class AppState {
 
     private func configureSources() async {
         guard phase != .recording else { return }
-        let key = [mode.rawValue, selectedScreenID, selectedCameraID, captureOptions.sourceKey]
-        guard key != appliedSources else { return }
+        let wasStarting = phase == .starting
+        if let fresh = try? await CaptureSources.shareableContent() {
+            self.content = fresh
+        }
+        guard phase != .recording else { return }
         guard let content, let id = selectedScreenID,
               let filter = CaptureSources.filter(for: id, in: content, options: captureOptions) else {
-            message = "No screen to capture."
+            isCaptureReady = false
+            appliedSources = []
+            if wasStarting { phase = .idle }
+            if (self.content != nil && message != permissionWarning) || message == nil {
+                message = "No screen to capture."
+            }
+            return
+        }
+        let topCrop = CaptureSources.menuBarCrop(for: id, in: content, options: captureOptions)
+        let key = [mode.rawValue, selectedScreenID, selectedCameraID, selectedMicrophoneID, captureOptions.sourceKey, String(Int(topCrop))]
+        guard key != appliedSources else {
+            if wasStarting { phase = .idle }
             return
         }
         let camera = cameras.first { $0.uniqueID == selectedCameraID }
-        if mode.capturesCamera, camera == nil { message = "No camera found." }
-        let wasStarting = phase == .starting
+        let microphone = microphones.first { $0.uniqueID == selectedMicrophoneID } ?? CaptureSources.defaultMicrophone()
         do {
-            let topCrop = CaptureSources.menuBarCrop(for: id, in: content, options: captureOptions)
             let captureBounds = CaptureSources.captureBounds(for: id, in: content, topCrop: topCrop)
             try await engine.configure(CaptureConfiguration(mode: mode, filter: filter, camera: camera,
-                                                            microphone: CaptureSources.defaultMicrophone(),
+                                                            microphone: microphone,
                                                             captureOptions: captureOptions,
                                                             topCrop: topCrop,
                                                             captureBounds: captureBounds))
             appliedSources = key
+            if mode.capturesCamera && camera == nil {
+                isCaptureReady = false
+                message = "No camera found."
+            } else {
+                isCaptureReady = true
+                if message != permissionWarning { message = nil }
+            }
             if wasStarting { phase = .idle }
         } catch {
+            isCaptureReady = false
+            appliedSources = []
+            if wasStarting { phase = .idle }
             message = "Cannot start capture: \(error.localizedDescription)"
+        }
+    }
+
+    @ObservationIgnored private var exportPauseGeneration: UInt64 = 0
+
+    /// Pauses live capture while exporting so the Media Engine is dedicated to
+    /// the export, and restarts sources when export ends.
+    func setCapturePausedForExport(_ paused: Bool) async {
+        exportPauseGeneration &+= 1
+        let gen = exportPauseGeneration
+        if paused {
+            await configureTask?.value
+            guard exportPauseGeneration == gen else { return }
+            await engine.pauseForExport()
+            appliedSources = []
+            isCaptureReady = false
+        } else {
+            await refreshSources()
+            guard exportPauseGeneration == gen else { return }
+            await applySources()
         }
     }
 
     // MARK: Recording
 
-    var canRecord: Bool { phase == .idle }
-    var canPause: Bool { phase == .recording }
-    var canResume: Bool { phase == .paused }
-    var canStop: Bool { phase == .recording || phase == .paused }
-    var canDiscard: Bool { phase == .recording || !(project?.completeClips.isEmpty ?? true) }
+    var canRecord: Bool { phase == .idle && isCaptureReady }
+    var canDiscard: Bool { phase == .recording || project.flatMap(Self.lastRecordedClip(in:)) != nil }
 
     func record() {
-        guard phase == .idle else { return }
+        guard canRecord else { return }
         if project == nil {
             do {
                 var created = try store.create(name: Self.newProjectName())
@@ -166,7 +232,6 @@ final class AppState {
                 return
             }
         }
-        project?.status = .recording
         startClip()
     }
 
@@ -177,7 +242,7 @@ final class AppState {
     }
 
     func resume() {
-        guard phase == .paused else { return }
+        guard phase == .paused, isCaptureReady else { return }
         startClip()
     }
 
@@ -200,11 +265,12 @@ final class AppState {
             clipStartDate = nil
             project.clips.removeAll { $0.id == id }
             phase = .paused
-        } else if let clip = project.clips.last(where: { !$0.isDeleted }) {
+        } else if let clip = Self.lastRecordedClip(in: project) {
             // A clip still being finished is deleted when its file completes.
             if clip.status == .complete {
-                try? FileManager.default.removeItem(at: store.clipURL(clip, in: project))
-                try? FileManager.default.removeItem(at: CursorFiles.url(clipFileName: clip.fileName, projectFolder: store.folder(for: project.id)))
+                removeClipFiles(fileName: clip.fileName, in: project.id)
+            } else {
+                TranscriptionService.shared.discard(fileName: clip.fileName, in: project.id)
             }
             project.clips.removeAll { $0.fileName == clip.fileName }
             onTakeDiscarded?(clip.fileName)
@@ -213,10 +279,138 @@ final class AppState {
         save()
     }
 
+    /// The most recently recorded live clip, whatever its timeline position
+    /// (the editor can reorder clips): highest clip number in the file name
+    /// (assigned in recording order), then latest `createdAt`.
+    static func lastRecordedClip(in project: Project) -> Clip? {
+        func number(_ clip: Clip) -> Int {
+            Int(clip.fileName.drop(while: { !$0.isNumber }).prefix(while: { $0.isNumber })) ?? -1
+        }
+        return project.clips.filter { !$0.isDeleted }.max { a, b in
+            (number(a), a.createdAt) < (number(b), b.createdAt)
+        }
+    }
+
     /// Closes the current project (it stays on disk) so the next recording starts a new one.
     func newProject() {
-        guard phase == .idle else { return }
+        guard phase == .idle || phase == .paused else { return }
+        if phase == .paused { phase = .idle }
         project = nil
+        onProjectSaved?()
+    }
+
+    /// Creates and activates a fresh project on disk immediately (used by the
+    /// Projects popover and File → New Project menu item).
+    @discardableResult
+    func createNewProject(name: String? = nil) -> Project? {
+        guard phase == .idle || phase == .paused else { return nil }
+        if phase == .paused { phase = .idle }
+        do {
+            var created = try store.create(name: name ?? Self.newProjectName())
+            created.style = VideoStyle.lastUsed
+            try store.save(created)
+            project = created
+            onProjectSaved?()
+            return created
+        } catch {
+            message = "Cannot create project: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    /// Renames a saved project on disk (and updates `self.project` if active).
+    func renameProject(id: UUID, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, phase == .idle || phase == .paused else { return }
+        if var active = project, active.id == id {
+            active.name = trimmed
+            project = active
+            save()
+            return
+        }
+        do {
+            var loaded = try store.load(id: id)
+            loaded.name = trimmed
+            try store.save(loaded)
+        } catch {
+            message = "Cannot rename project: \(error.localizedDescription)"
+        }
+    }
+
+    /// All projects currently saved on disk, most recently modified first.
+    func availableProjects() -> [Project] { store.all() }
+
+    var hasCustomProjectsFolder: Bool { ProjectStore.customRoot != nil }
+
+    /// Lets the user choose a new folder where Gild stores projects.
+    func chooseProjectsFolder() {
+        guard phase == .idle || phase == .paused, finishingCount == 0 else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Choose Projects Folder"
+        panel.prompt = "Use Folder"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = store.root
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if phase == .paused { phase = .idle }
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        onWillChangeStore?()
+        ProjectStore.customRoot = url
+        store = ProjectStore(root: url)
+        let recent = store.mostRecent()
+        project = recent
+        onProjectSaved?()
+        if let recent { recoverProjectIfNeeded(recent) }
+    }
+
+    /// Resets project storage back to the default Application Support location.
+    func resetProjectsFolder() {
+        guard phase == .idle || phase == .paused, finishingCount == 0 else { return }
+        if phase == .paused { phase = .idle }
+        onWillChangeStore?()
+        ProjectStore.customRoot = nil
+        store = ProjectStore(root: ProjectStore.defaultRoot)
+        let recent = store.mostRecent()
+        project = recent
+        onProjectSaved?()
+        if let recent { recoverProjectIfNeeded(recent) }
+    }
+
+    /// Opens the current projects folder in Finder.
+    func revealProjectsFolder() {
+        try? FileManager.default.createDirectory(at: store.root, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(store.root)
+    }
+
+    /// Switches to another saved project when not recording.
+    func switchProject(to id: UUID) {
+        guard phase == .idle || phase == .paused, finishingCount == 0, !isExporting, project?.id != id else { return }
+        if phase == .paused { phase = .idle }
+        do {
+            let loaded = try store.load(id: id)
+            project = loaded
+            onProjectSaved?()
+            recoverProjectIfNeeded(loaded)
+        } catch {
+            message = "Cannot open project: \(error.localizedDescription)"
+        }
+    }
+
+    private func recoverProjectIfNeeded(_ loaded: Project) {
+        guard loaded.clips.contains(where: { $0.status == .recording }) else { return }
+        let targetID = loaded.id
+        let targetStore = store
+        Task { @MainActor [weak self] in
+            let recovered = await targetStore.recover(loaded)
+            guard let self,
+                  self.project?.id == targetID,
+                  self.store.root == targetStore.root,
+                  self.phase != .recording else { return }
+            self.project = recovered
+            self.onProjectSaved?()
+        }
     }
 
     /// Changes the project (an edit) and saves it.
@@ -230,14 +424,50 @@ final class AppState {
     /// Deletes the project folder with all its clips (after a successful
     /// export) and starts over with no project.
     func deleteProject() throws {
-        guard let project, phase == .idle else { return }
+        guard let project, phase == .idle, finishingCount == 0 else { return }
         try store.delete(project)
         self.project = nil
     }
 
+    /// Deletes the exported project `id` (from `exportStore`) after a
+    /// successful export. Only that project: if another one is open now, it
+    /// stays open.
+    func deleteExportedProject(id: UUID, store exportStore: ProjectStore) throws {
+        guard phase == .idle, finishingCount == 0 else { return }
+        if let project, project.id == id, store.root == exportStore.root {
+            try store.delete(project)
+            self.project = nil
+        } else {
+            let folder = exportStore.folder(for: id)
+            if FileManager.default.fileExists(atPath: folder.path) {
+                try FileManager.default.removeItem(at: folder)
+            }
+        }
+    }
+
+    /// Deletes a saved project by id; if it was open, switches to the next
+    /// remaining project (or clears `project` when none remain).
+    func deleteProject(id: UUID) throws {
+        guard phase == .idle || phase == .paused, finishingCount == 0, !isExporting else { return }
+        if phase == .paused { phase = .idle }
+        var fallback: Project?
+        if let current = project, current.id == id {
+            try store.delete(current)
+            fallback = store.mostRecent()
+            project = fallback
+        } else if let target = try? store.load(id: id) {
+            try store.delete(target)
+        } else {
+            try FileManager.default.removeItem(at: store.folder(for: id))
+        }
+        onProjectSaved?()
+        if let fallback { recoverProjectIfNeeded(fallback) }
+    }
+
     private func startClip() {
         guard var project else { return }
-        let clip = Clip(fileName: String(format: "clip-%04d.mov", project.nextClipNumber), mode: mode, tracks: mode.tracks)
+        var clip = Clip(fileName: String(format: "clip-%04d.mov", project.nextClipNumber), mode: mode, tracks: mode.tracks)
+        clip.speed = project.style.defaultSpeed
         let start = CaptureEngine.hostNow
         let cursorURL = clip.tracks.contains(.screen)
             ? CursorFiles.url(clipFileName: clip.fileName, projectFolder: store.folder(for: project.id))
@@ -248,6 +478,7 @@ final class AppState {
             message = error.localizedDescription
             return
         }
+        project.status = .recording
         project.nextClipNumber += 1
         project.clips.append(clip)
         self.project = project
@@ -264,33 +495,38 @@ final class AppState {
         recordingClipID = nil
         clipStartDate = nil
         finishingCount += 1
-        let url = store.clipURL(clip, in: project)
+        let projectID = project.id
+        let targetStore = store
+        let url = targetStore.clipURL(clip, in: project)
         engine.finishClip(at: CaptureEngine.hostNow) { [weak self] result in
-            self?.clipFinished(id: id, url: url, result: result)
+            self?.clipFinished(id: id, projectID: projectID, store: targetStore, url: url, result: result)
         }
     }
 
-    private func clipFinished(id: UUID, url: URL, result: Result<Double, Error>) {
-        finishingCount -= 1
-        guard var project, let index = project.clips.firstIndex(where: { $0.id == id }) else {
-            // Discarded while it was being finished: delete its file (only
-            // that one; files of entries deleted in the editor stay for undo).
-            // A project closed meanwhile keeps it (recovery finishes it).
-            if let project, url.deletingLastPathComponent().path == store.clipsFolder(for: project.id).path,
-               !project.uses(url.lastPathComponent) {
-                try? FileManager.default.removeItem(at: url)
-                try? FileManager.default.removeItem(at: CursorFiles.url(clipFileName: url.lastPathComponent, projectFolder: store.folder(for: project.id)))
+    private func clipFinished(id: UUID, projectID: UUID, store targetStore: ProjectStore, url: URL, result: Result<Double, Error>) {
+        finishingCount = max(0, finishingCount - 1)
+        guard var project, project.id == projectID,
+              let index = project.clips.firstIndex(where: { $0.id == id }) else {
+            // Discarded while it was being finished: delete its file if that
+            // project is still active and no other entry uses it.
+            if let project, project.id == projectID, !project.uses(url.lastPathComponent) {
+                removeClipFiles(fileName: url.lastPathComponent, in: projectID, store: targetStore)
             }
             return
         }
         switch result {
         case .success(let duration):
-            project.clips[index].status = .complete
-            project.clips[index].duration = duration
+            if !duration.isFinite || duration < Clip.minimumPiece {
+                let shortClip = project.clips[index]
+                removeClipFiles(fileName: shortClip.fileName, in: project.id, store: targetStore)
+                project.clips.remove(at: index)
+            } else {
+                project.clips[index].status = .complete
+                project.clips[index].duration = duration
+            }
         case .failure(let error):
             let failedClip = project.clips[index]
-            try? FileManager.default.removeItem(at: store.clipURL(failedClip, in: project))
-            try? FileManager.default.removeItem(at: CursorFiles.url(clipFileName: failedClip.fileName, projectFolder: store.folder(for: project.id)))
+            removeClipFiles(fileName: failedClip.fileName, in: project.id, store: targetStore)
             project.clips.remove(at: index)
             message = "Clip could not be saved: \(error.localizedDescription)"
         }
@@ -298,15 +534,36 @@ final class AppState {
         save()
     }
 
+    private func removeClipFiles(fileName: String, in projectID: UUID, store targetStore: ProjectStore? = nil) {
+        let activeStore = targetStore ?? store
+        let projectFolder = activeStore.folder(for: projectID)
+        try? FileManager.default.removeItem(at: activeStore.clipsFolder(for: projectID).appendingPathComponent(fileName))
+        try? FileManager.default.removeItem(at: CursorFiles.url(clipFileName: fileName, projectFolder: projectFolder))
+        try? FileManager.default.removeItem(at: TranscriptFiles.url(clipFileName: fileName, projectFolder: projectFolder))
+        TranscriptionService.shared.discard(fileName: fileName, in: projectID)
+    }
+
+    /// A stopped capture stream (e.g. "Stop sharing", display unplugged)
+    /// still has a working writer: finish the clip like a normal stop so the
+    /// footage is kept. A failed writer was already cancelled: drop its clip.
     private func handleEngineError(_ text: String) {
         message = text
-        if phase == .recording, let id = recordingClipID {
-            recordingClipID = nil
-            clipStartDate = nil
-            project?.clips.removeAll { $0.id == id }
-            phase = .paused
-            save()
+        appliedSources = []
+        isCaptureReady = false
+        if phase == .recording, recordingClipID != nil, engine.isWritingClip {
+            finishClip()
+            message = text + " The recording so far was saved."
+        } else {
+            engine.cancelClip()
+            if phase == .recording, let id = recordingClipID {
+                recordingClipID = nil
+                clipStartDate = nil
+                project?.clips.removeAll { $0.id == id }
+            }
         }
+        phase = .idle
+        if project?.status == .recording { project?.status = .recorded }
+        save()
     }
 
     private func save() {

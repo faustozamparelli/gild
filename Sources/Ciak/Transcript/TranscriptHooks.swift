@@ -41,13 +41,40 @@ enum TranscriptHooks {
 
     private static var window: NSWindow?
 
+    private struct DebugTranscriptPanel: View {
+        let project: Project
+        let store: ProjectStore
+
+        @ViewState private var minSilence = AnalysisSettings().minSilence
+        @ViewState private var unticked: Set<String> = []
+
+        var body: some View {
+            TranscriptPanel(
+                project: project,
+                activeClipID: nil,
+                store: store,
+                minSilence: $minSilence,
+                unticked: $unticked,
+                onCut: { id, ranges in
+                    let text = ranges.map { String(format: "%.2f–%.2f", $0.lowerBound, $0.upperBound) }
+                    print("cut \(id): \(text.joined(separator: ", "))")
+                },
+                onSeek: { id, seconds in print("seek \(id): \(seconds)") },
+                onEditWord: { clip, wordIndex, newText in
+                    TranscriptionService.shared.updateWord(
+                        at: wordIndex,
+                        to: newText,
+                        clipFileName: clip.fileName,
+                        projectID: project.id,
+                        projectFolder: store.folder(for: project.id)
+                    )
+                }
+            )
+        }
+    }
+
     static func showWindow(project: Project, store: ProjectStore) {
-        let panel = TranscriptPanel(project: project, activeClipID: nil, store: store,
-                                    onCut: { id, ranges in
-                                        let text = ranges.map { String(format: "%.2f–%.2f", $0.lowerBound, $0.upperBound) }
-                                        print("cut \(id): \(text.joined(separator: ", "))")
-                                    },
-                                    onSeek: { id, seconds in print("seek \(id): \(seconds)") })
+        let panel = DebugTranscriptPanel(project: project, store: store)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 560),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.title = "Transcript (debug)"

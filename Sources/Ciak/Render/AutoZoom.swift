@@ -104,6 +104,7 @@ enum AutoZoomBuilder {
         let enabled = clip.autoZoomOverride ?? style.autoZoomEnabled
         guard enabled,
               clip.tracks.contains(.screen),
+              partDuration.isFinite,
               partDuration > 0,
               let cursorTrack,
               !cursorTrack.samples.isEmpty
@@ -116,35 +117,51 @@ enum AutoZoomBuilder {
         let ranges = clip.keptRanges
         guard !ranges.isEmpty else { return nil }
 
+        var rangeSpans: [(start: Double, end: Double)] = []
+        rangeSpans.reserveCapacity(ranges.count)
+        var acc = 0.0
+        for r in ranges {
+            let s = min(acc / clip.speed, partDuration)
+            acc += r.duration
+            let e = min(acc / clip.speed, partDuration)
+            rangeSpans.append((start: s, end: e))
+        }
+
+        // Filter stray Record/Stop clicks in source time so clicks near split/trim boundaries still zoom.
+        let filterSourceEdges = clip.duration > 1.5
         var mapped: [MappedSample] = []
         mapped.reserveCapacity(cursorTrack.samples.count)
         for sample in cursorTrack.samples {
-            guard ranges.contains(where: { sample.t >= $0.start && sample.t <= $0.end }) else { continue }
+            guard let rangeIndex = ranges.firstIndex(where: { sample.t >= $0.start && sample.t <= $0.end }) else { continue }
             let localT = min(max(clip.editedOffset(ofSourceTime: sample.t), 0), partDuration)
+            let clickAllowed = sample.clicked && (!filterSourceEdges || (sample.t >= 0.15 && sample.t <= clip.duration - 0.20))
             mapped.append(MappedSample(
                 t: localT,
                 x: CGFloat(min(max(sample.x, 0), 1)),
                 y: CGFloat(min(max(sample.y, 0), 1)),
-                clicked: sample.clicked
+                clicked: clickAllowed,
+                rangeIndex: rangeIndex
             ))
         }
         guard !mapped.isEmpty else { return nil }
-        mapped.sort { $0.t < $1.t }
+        mapped.sort {
+            if $0.t != $1.t { return $0.t < $1.t }
+            return $0.rangeIndex < $1.rangeIndex
+        }
 
-        // 2. Extract click events, ignoring stray Record/Stop boundary clicks and deduplicating < 0.15 s.
-        let ignoreStart = partDuration > 1.5 ? 0.15 : 0.0
-        let ignoreEnd = partDuration > 1.5 ? partDuration - 0.20 : partDuration
+        // 2. Extract click events, deduplicating rapid clicks (< 0.15 s) within the same kept range.
         var clicks: [MappedSample] = []
         for sample in mapped where sample.clicked {
-            guard sample.t >= ignoreStart && sample.t <= ignoreEnd else { continue }
-            if let prev = clicks.last, sample.t - prev.t < clickDedupeInterval {
+            if let prev = clicks.last,
+               prev.rangeIndex == sample.rangeIndex,
+               sample.t - prev.t < clickDedupeInterval {
                 continue
             }
             clicks.append(sample)
         }
         guard !clicks.isEmpty else { return nil }
 
-        // 3. Group consecutive clicks separated by <= 2.8 s into calm zoom windows.
+        // 3. Group consecutive clicks within the same kept range separated by <= 2.8 s into calm zoom windows.
         let edgeBuffer = partDuration > 2.0 ? 0.15 : 0.0
         let minTime = edgeBuffer
         let maxTime = max(edgeBuffer, partDuration - edgeBuffer)
@@ -153,12 +170,18 @@ enum AutoZoomBuilder {
         var groupStart = 0
         while groupStart < clicks.count {
             var groupEnd = groupStart
-            while groupEnd + 1 < clicks.count && clicks[groupEnd + 1].t - clicks[groupEnd].t <= windowMergeGap {
+            while groupEnd + 1 < clicks.count
+                && clicks[groupEnd + 1].rangeIndex == clicks[groupEnd].rangeIndex
+                && clicks[groupEnd + 1].t - clicks[groupEnd].t <= windowMergeGap {
                 groupEnd += 1
             }
             let groupClicks = Array(clicks[groupStart...groupEnd])
-            let wStart = max(minTime, groupClicks[0].t - preClickLead)
-            let wEnd = min(maxTime, groupClicks[groupClicks.count - 1].t + postClickHold)
+            let rIdx = groupClicks[0].rangeIndex
+            let span = rangeSpans[rIdx]
+            let rangeMin = rIdx == 0 ? max(minTime, span.start) : span.start
+            let rangeMax = rIdx == ranges.count - 1 ? min(maxTime, span.end) : span.end
+            let wStart = max(rangeMin, groupClicks[0].t - preClickLead)
+            let wEnd = min(rangeMax, groupClicks[groupClicks.count - 1].t + postClickHold)
             if wEnd - wStart > 0.08 {
                 windows.append(ZoomWindow(start: wStart, end: wEnd, clicks: groupClicks))
             }
@@ -171,9 +194,11 @@ enum AutoZoomBuilder {
         var gridT: [Double] = []
         var cursorX: [CGFloat] = []
         var cursorY: [CGFloat] = []
+        var gridRangeIndex: [Int] = []
         gridT.reserveCapacity(estimatedSteps)
         cursorX.reserveCapacity(estimatedSteps)
         cursorY.reserveCapacity(estimatedSteps)
+        gridRangeIndex.reserveCapacity(estimatedSteps)
 
         var step = 0
         while true {
@@ -195,13 +220,22 @@ enum AutoZoomBuilder {
                 let s = mapped[min(srcIndex, mapped.count - 1)]
                 cursorX.append(s.x)
                 cursorY.append(s.y)
+                gridRangeIndex.append(s.rangeIndex)
             } else {
                 let a = mapped[srcIndex]
                 let b = mapped[srcIndex + 1]
-                let span = b.t - a.t
-                let u = span > 0 ? CGFloat((t - a.t) / span) : 0
-                cursorX.append(a.x + (b.x - a.x) * u)
-                cursorY.append(a.y + (b.y - a.y) * u)
+                if a.rangeIndex != b.rangeIndex {
+                    let chosen = t < rangeSpans[a.rangeIndex].end ? a : b
+                    cursorX.append(chosen.x)
+                    cursorY.append(chosen.y)
+                    gridRangeIndex.append(chosen.rangeIndex)
+                } else {
+                    let span = b.t - a.t
+                    let u = span > 0 ? CGFloat((t - a.t) / span) : 0
+                    cursorX.append(a.x + (b.x - a.x) * u)
+                    cursorY.append(a.y + (b.y - a.y) * u)
+                    gridRangeIndex.append(a.rangeIndex)
+                }
             }
         }
 
@@ -209,9 +243,13 @@ enum AutoZoomBuilder {
         let count = gridT.count
         var cumDist = [Double](repeating: 0, count: count)
         for i in 1..<count {
-            let dx = Double(cursorX[i] - cursorX[i - 1])
-            let dy = Double(cursorY[i] - cursorY[i - 1])
-            cumDist[i] = cumDist[i - 1] + hypot(dx, dy)
+            if gridRangeIndex[i] != gridRangeIndex[i - 1] {
+                cumDist[i] = cumDist[i - 1]
+            } else {
+                let dx = Double(cursorX[i] - cursorX[i - 1])
+                let dy = Double(cursorY[i] - cursorY[i - 1])
+                cumDist[i] = cumDist[i - 1] + hypot(dx, dy)
+            }
         }
 
         let velocitySteps = max(1, Int((velocityWindow * gridRate).rounded()))
@@ -365,6 +403,7 @@ enum AutoZoomBuilder {
         let x: CGFloat
         let y: CGFloat
         let clicked: Bool
+        let rangeIndex: Int
     }
 
     private struct ZoomWindow {

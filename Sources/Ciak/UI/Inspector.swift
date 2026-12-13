@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Right column: the selected clip(s) layout and speed, the project's look,
@@ -14,12 +15,19 @@ struct Inspector: View {
                     if !editor.selectedClips.isEmpty {
                         ClipSection(editor: editor, theme: theme)
                         sectionDivider(theme)
+                    } else {
+                        NewClipsSection(editor: editor, theme: theme)
+                            .disabled(editor.exportProgress != nil)
+                        sectionDivider(theme)
                     }
                     LookSection(editor: editor, theme: theme)
+                        .disabled(editor.exportProgress != nil)
                     sectionDivider(theme)
                     AudioSection(editor: editor)
+                        .disabled(editor.exportProgress != nil)
                     sectionDivider(theme)
                     ExportSection(editor: editor)
+                        .disabled(editor.exportProgress != nil)
                 }
                 .padding(.vertical, 6)
             }
@@ -92,17 +100,22 @@ private struct OptionPillButton: View {
     let theme: Theme
     let action: () -> Void
 
+    @ViewState private var isHovered = false
+
     var body: some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 11, weight: selected ? .semibold : .medium))
                 .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .foregroundStyle(selected ? Color.white : Color.primary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 5)
+                .padding(.horizontal, 2)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(selected ? Color.accentColor : theme.surface)
+                        .fill(selected ? Color.accentColor : (isHovered ? theme.surfaceHover : theme.surface))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -110,6 +123,7 @@ private struct OptionPillButton: View {
                 )
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -118,17 +132,84 @@ private struct SpeedPills: View {
     let theme: Theme
     let onSelect: (Double) -> Void
 
-    private let speeds: [Double] = [1, 1.25, 1.5, 2.0]
+    static let presets: [Double] = [1, 1.1, 1.2, 1.35, 1.5, 1.75]
 
     var body: some View {
         HStack(spacing: 4) {
-            ForEach(speeds, id: \.self) { speed in
+            ForEach(Self.presets, id: \.self) { speed in
                 let selected = activeSpeed.map { abs($0 - speed) < 0.001 } ?? false
                 OptionPillButton(title: speedTitle(speed), selected: selected, theme: theme) {
                     onSelect(speed)
                 }
             }
         }
+    }
+}
+
+private struct DefaultSpeedToggleRow: View {
+    let targetSpeed: Double?
+    let editor: Editor
+
+    var body: some View {
+        let currentDefault = editor.style.defaultSpeed
+        if let targetSpeed {
+            let isDefault = abs(currentDefault - targetSpeed) < 0.001
+            let isBaseline = abs(targetSpeed - 1.0) < 0.001 && isDefault
+            HStack(spacing: 6) {
+                Toggle(isOn: Binding(
+                    get: { isDefault && !isBaseline },
+                    set: { enabled in
+                        editor.editStyle { style in
+                            style.defaultSpeed = enabled ? targetSpeed : 1.0
+                        }
+                    }
+                )) {
+                    Text(isBaseline
+                         ? "Future clips default to 1×"
+                         : (isDefault
+                            ? "Default for future clips"
+                            : (abs(currentDefault - 1.0) > 0.001
+                               ? "Use for future clips (default \(speedTitle(currentDefault)))"
+                               : "Use for future clips")))
+                        .font(.system(size: 11))
+                        .foregroundStyle(isDefault && !isBaseline ? .primary : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .disabled(isBaseline)
+                Spacer(minLength: 0)
+            }
+            .help("Apply \(speedTitle(targetSpeed)) automatically to newly recorded clips")
+        } else if abs(currentDefault - 1.0) > 0.001 {
+            Text("Future clips default to \(speedTitle(currentDefault))")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct NewClipsSection: View {
+    let editor: Editor
+    let theme: Theme
+
+    var body: some View {
+        let defaultSpeed = editor.style.defaultSpeed
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeader("New Clips") {
+                Text("Default \(speedTitle(defaultSpeed))")
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            SpeedPills(activeSpeed: defaultSpeed, theme: theme) { speed in
+                editor.editStyle { $0.defaultSpeed = speed }
+            }
+            .help("Speed applied automatically to newly recorded clips")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
     }
 }
 
@@ -185,6 +266,14 @@ private struct ClipSection: View {
     @ViewBuilder
     private func singleClipBody(_ clip: Clip) -> some View {
         let number = (editor.project?.editedClips.firstIndex(where: { $0.id == clip.id }) ?? 0) + 1
+        let singleLayoutChoices: [ClipLayout] = {
+            var choices = ClipLayout.allCases.filter { $0.resolved(hasScreen: clip.hasScreen, hasCamera: clip.hasCamera) == $0 }
+            if let override = clip.layoutOverride, !choices.contains(override) {
+                choices.append(override)
+            }
+            return choices
+        }()
+
         SectionHeader("Clip \(number)") {
             Text("\(formatDuration(clip.editedDuration)) of \(formatDuration(clip.duration))")
                 .font(.system(size: 11))
@@ -198,7 +287,7 @@ private struct ClipSection: View {
                 set: { editor.setLayout($0, for: clip.id) }
             )) {
                 Text("Project default").tag(ClipLayout?.none)
-                ForEach(ClipLayout.allCases.filter { $0.resolved(hasScreen: clip.hasScreen, hasCamera: clip.hasCamera) == $0 }) {
+                ForEach(singleLayoutChoices) {
                     Text($0.title).tag(Optional($0))
                 }
             }
@@ -226,35 +315,22 @@ private struct ClipSection: View {
         }
 
         VStack(alignment: .leading, spacing: 6) {
-            Text("Speed")
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
+            HStack {
+                Text("Speed")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if !SpeedPills.presets.contains(where: { abs($0 - clip.speed) < 0.001 }) {
+                    Text(speedTitle(clip.speed))
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
             SpeedPills(activeSpeed: clip.speed, theme: theme) { speed in
                 editor.setSpeed(speed, for: clip.id)
             }
-        }
-
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Trim")
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
-            HStack(spacing: 6) {
-                Button("Start to playhead") {
-                    editor.trimAtPlayhead(keepAfter: true)
-                }
-                .controlSize(.small)
-                .frame(maxWidth: .infinity)
-                .disabled(!editor.canTrimAtPlayhead)
-                .help("Trim start (Q)")
-
-                Button("End to playhead") {
-                    editor.trimAtPlayhead(keepAfter: false)
-                }
-                .controlSize(.small)
-                .frame(maxWidth: .infinity)
-                .disabled(!editor.canTrimAtPlayhead)
-                .help("Trim end (W)")
-            }
+            DefaultSpeedToggleRow(targetSpeed: clip.speed, editor: editor)
         }
     }
 
@@ -262,16 +338,23 @@ private struct ClipSection: View {
     private func multiClipBody(_ clips: [Clip]) -> some View {
         let totalEdited = clips.reduce(0.0) { $0 + $1.editedDuration }
         let uniqueLayouts = Set(clips.map(\.layoutOverride))
+        let sharedLayoutOverride: ClipLayout? = uniqueLayouts.count == 1 ? (uniqueLayouts.first ?? nil) : nil
         let layoutSelection: MultiLayoutTag = {
-            if uniqueLayouts.count == 1, let common = uniqueLayouts.first {
-                return common.map(MultiLayoutTag.layout) ?? .projectDefault
+            if uniqueLayouts.count == 1 {
+                return sharedLayoutOverride.map(MultiLayoutTag.layout) ?? .projectDefault
             }
             return .mixed
         }()
         let validLayouts = ClipLayout.allCases.filter { layout in
             clips.allSatisfy { layout.resolved(hasScreen: $0.hasScreen, hasCamera: $0.hasCamera) == layout }
         }
-        let layoutChoices = validLayouts.isEmpty ? ClipLayout.allCases : validLayouts
+        let layoutChoices: [ClipLayout] = {
+            var choices = validLayouts.isEmpty ? ClipLayout.allCases : validLayouts
+            if let shared = sharedLayoutOverride, !choices.contains(shared) {
+                choices.append(shared)
+            }
+            return choices
+        }()
 
         let commonSpeed: Double? = {
             guard let first = clips.first?.speed else { return nil }
@@ -330,7 +413,7 @@ private struct ClipSection: View {
                     }
                 }
                 AutoZoomPills(activeValue: commonAutoZoom, isMixed: isMixed, theme: theme) { override in
-                    editor.setAutoZoom(override, for: editor.selectedClipIDs)
+                    editor.setAutoZoom(override, for: Set(screenClips.map(\.id)))
                 }
             }
             .help("Turn auto-zoom on or off for selected clips")
@@ -351,6 +434,7 @@ private struct ClipSection: View {
             SpeedPills(activeSpeed: commonSpeed, theme: theme) { speed in
                 editor.setSpeed(speed, for: editor.selectedClipIDs)
             }
+            DefaultSpeedToggleRow(targetSpeed: commonSpeed, editor: editor)
         }
 
         InspectorRow(label: "Combined length") {
@@ -368,22 +452,37 @@ private struct LookSection: View {
     let editor: Editor
     let theme: Theme
 
+    @ViewState private var hoveredLayout: ClipLayout?
+    @ViewState private var hoveredBackgroundID: String?
+    @ViewState private var showUnlockSheet = false
+    @ViewState private var showLicensePopover = false
+
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
+    private let swatchColumns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 8)
 
     var body: some View {
         let style = editor.style
+        let showsBackdropControls = style.layout != .face && style.layout != .faceWithScreen
+        let showsShadowControl = style.layout != .face
+        let showsCameraControls = style.layout.usesCamera
+        let showsFloatingControls = style.layout.hasFloatingOverlay
+        let showsAutoZoomControls = style.layout.usesScreen
+        let showsSwapControl = style.layout.supportsSwap
+            || editor.state.project?.clips.contains { $0.layoutOverride?.supportsSwap == true } == true
+
         VStack(alignment: .leading, spacing: 14) {
             SectionHeader("Look")
 
-            // 3-column visual layout grid for all 9 ClipLayouts
+            // 3-column visual layout grid for all ClipLayouts
             LazyVGrid(columns: columns, spacing: 6) {
                 ForEach(ClipLayout.allCases) { layout in
                     let selected = style.layout == layout
+                    let hovered = hoveredLayout == layout
                     Button {
                         editor.editStyle { $0.layout = layout }
                     } label: {
                         VStack(spacing: 4) {
-                            LayoutPreviewIcon(layout: layout, selected: selected, theme: theme)
+                            LayoutPreviewIcon(layout: layout, selected: selected, theme: theme, swapSides: style.swapSides)
                             Text(layout.title)
                                 .font(.system(size: 10, weight: selected ? .semibold : .regular))
                                 .foregroundStyle(selected ? Color.accentColor : Color.primary)
@@ -395,7 +494,9 @@ private struct LookSection: View {
                         .frame(maxWidth: .infinity)
                         .background(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(selected ? Color.accentColor.opacity(theme.isDark ? 0.16 : 0.10) : theme.surface)
+                                .fill(selected
+                                    ? Color.accentColor.opacity(theme.isDark ? 0.16 : 0.10)
+                                    : (hovered ? theme.surfaceHover : theme.surface))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -404,133 +505,241 @@ private struct LookSection: View {
                     }
                     .buttonStyle(.plain)
                     .help(layout.title)
+                    .onHover { isHovering in
+                        hoveredLayout = isHovering ? layout : (hoveredLayout == layout ? nil : hoveredLayout)
+                    }
                 }
             }
 
-            // Background swatches + picture button
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Background")
-                        .font(.system(size: 12))
-                    Spacer()
-                    HStack(spacing: 6) {
-                        if style.backgroundImagePath != nil {
-                            Button("Remove") { editor.editStyle { $0.backgroundImagePath = nil } }
+            if showsBackdropControls {
+                // Background swatches + picture button
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Background")
+                            .font(.system(size: 12))
+                        Spacer()
+                        HStack(spacing: 6) {
+                            if style.backgroundImagePath != nil {
+                                Button("Remove") { editor.removeBackgroundImage() }
+                                    .controlSize(.small)
+                            }
+                            Button("Picture…") { editor.chooseBackgroundImage() }
                                 .controlSize(.small)
                         }
-                        Button("Picture…") { editor.chooseBackgroundImage() }
-                            .controlSize(.small)
                     }
-                }
-                HStack(spacing: 7) {
-                    ForEach(BackgroundPreset.all) { preset in
-                        let selected = style.backgroundImagePath == nil && style.background == preset.id
-                        Button {
-                            editor.editStyle {
-                                $0.background = preset.id
-                                $0.backgroundImagePath = nil
+                    LazyVGrid(columns: swatchColumns, spacing: 6) {
+                        ForEach(BackgroundPreset.all) { preset in
+                            let selected = style.backgroundImagePath == nil && style.background == preset.id
+                            let hovered = hoveredBackgroundID == preset.id
+                            Button {
+                                editor.editStyle {
+                                    $0.background = preset.id
+                                    $0.backgroundImagePath = nil
+                                }
+                            } label: {
+                                Circle()
+                                    .fill(LinearGradient(
+                                        colors: [color(preset.from), color(preset.to)],
+                                        startPoint: .topLeading, endPoint: .bottomTrailing
+                                    ))
+                                    .frame(width: 22, height: 22)
+                                    .overlay(
+                                        Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 1)
+                                    )
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(
+                                                selected ? Color.accentColor : (hovered ? Color.primary.opacity(0.45) : .clear),
+                                                lineWidth: selected ? 2 : 1.5
+                                            )
+                                            .padding(-2.5)
+                                    )
+                                    .padding(2.5)
                             }
-                        } label: {
-                            Circle()
-                                .fill(LinearGradient(
-                                    colors: [color(preset.from), color(preset.to)],
-                                    startPoint: .topLeading, endPoint: .bottomTrailing
-                                ))
-                                .frame(width: 20, height: 20)
-                                .overlay(
-                                    Circle().strokeBorder(theme.border, lineWidth: 1)
-                                )
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 2)
-                                        .padding(-2)
-                                )
+                            .buttonStyle(.plain)
+                            .help(preset.title)
+                            .onHover { isHovering in
+                                hoveredBackgroundID = isHovering ? preset.id : (hoveredBackgroundID == preset.id ? nil : hoveredBackgroundID)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .help(preset.title)
                     }
-                    Spacer(minLength: 0)
                 }
             }
 
             // Sliders
-            VStack(spacing: 10) {
-                sliderRow("Padding", value: editor.styleBinding(\.padding), range: 0...200, readout: "\(Int(style.padding)) px")
-                sliderRow("Corners", value: editor.styleBinding(\.cornerRadius), range: 0...60, readout: "\(Int(style.cornerRadius)) px")
-                sliderRow("Camera size", value: editor.styleBinding(\.bubbleSize), range: 0.15...0.5, readout: "\(Int((style.bubbleSize * 100).rounded()))%")
+            if showsBackdropControls || showsFloatingControls {
+                VStack(spacing: 10) {
+                    if showsBackdropControls {
+                        sliderRow("Padding", value: editor.styleBinding(\.padding), range: 0...200, readout: "\(Int(style.padding)) px")
+                        sliderRow("Corners", value: editor.styleBinding(\.cornerRadius), range: 0...60, readout: "\(Int(style.cornerRadius)) px")
+                    }
+                    if showsFloatingControls {
+                        let sizeLabel = style.layout == .faceWithScreen ? "Screen PiP size" : "Camera size"
+                        sliderRow(sizeLabel, value: editor.styleBinding(\.bubbleSize), range: 0.15...0.5, readout: "\(Int((style.bubbleSize * 100).rounded()))%")
+                    }
+                }
             }
 
             // Toggles
             VStack(spacing: 8) {
-                InspectorRow(label: "Shadow") {
-                    Toggle("Shadow", isOn: editor.styleBinding(\.shadow))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                if showsShadowControl {
+                    InspectorRow(label: "Shadow") {
+                        Toggle("Shadow", isOn: editor.styleBinding(\.shadow))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
                 }
-                InspectorRow(label: "Flip camera") {
-                    Toggle("Flip camera", isOn: editor.styleBinding(\.mirrorCamera))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                if showsCameraControls {
+                    InspectorRow(label: "Flip camera") {
+                        Toggle("Flip camera", isOn: editor.styleBinding(\.mirrorCamera))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
                 }
-                InspectorRow(label: "Captions") {
-                    Toggle("Captions", isOn: editor.styleBinding(\.captionsEnabled))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                if showsSwapControl {
+                    InspectorRow(label: "Swap sides") {
+                        Toggle("Swap sides", isOn: editor.styleBinding(\.swapSides))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
                 }
-                InspectorRow(label: "Auto-zoom") {
-                    Toggle("Auto-zoom", isOn: editor.styleBinding(\.autoZoomEnabled))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                }
-                .help("Automatically zoom and pan screen recordings around clicks")
+                if showsAutoZoomControls {
+                    InspectorRow(label: "Auto-zoom") {
+                        Toggle("Auto-zoom", isOn: editor.styleBinding(\.autoZoomEnabled))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                    .help("Automatically zoom and pan screen recordings around clicks")
 
-                if style.autoZoomEnabled {
-                    InspectorRow(label: "Zoom") {
-                        Picker("Zoom", selection: editor.styleBinding(\.autoZoomStrength)) {
-                            ForEach(AutoZoomStrength.allCases) { strength in
-                                Text(strength.title).tag(strength)
+                    if style.autoZoomEnabled {
+                        InspectorRow(label: "Zoom") {
+                            Picker("Zoom", selection: editor.styleBinding(\.autoZoomStrength)) {
+                                ForEach(AutoZoomStrength.allCases) { strength in
+                                    Text(strength.title).tag(strength)
+                                }
                             }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                            .frame(maxWidth: 165)
                         }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .controlSize(.small)
-                        .frame(maxWidth: 165)
-                    }
-                    InspectorRow(label: "Motion") {
-                        Picker("Motion", selection: editor.styleBinding(\.autoZoomBehavior)) {
-                            ForEach(AutoZoomBehavior.allCases) { behavior in
-                                Text(behavior.title).tag(behavior)
+                        InspectorRow(label: "Motion") {
+                            Picker("Motion", selection: editor.styleBinding(\.autoZoomBehavior)) {
+                                ForEach(AutoZoomBehavior.allCases) { behavior in
+                                    Text(behavior.title).tag(behavior)
+                                }
                             }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                            .frame(maxWidth: 165)
                         }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .controlSize(.small)
-                        .frame(maxWidth: 165)
+                        .help("Steady locks calmly onto clicks (best when moving the mouse a lot). Follow gently tracks the cursor and pulls back on rapid movement.")
                     }
-                    .help("Steady locks calmly onto clicks (best when moving the mouse a lot). Follow gently tracks the cursor and pulls back on rapid movement.")
                 }
             }
 
-            // Camera corner
-            InspectorRow(label: "Camera corner") {
-                Picker("Camera corner", selection: editor.styleBinding(\.bubbleCorner)) {
-                    Image(systemName: "arrow.up.left").tag(BubbleCorner.topLeft)
-                    Image(systemName: "arrow.up.right").tag(BubbleCorner.topRight)
-                    Image(systemName: "arrow.down.left").tag(BubbleCorner.bottomLeft)
-                    Image(systemName: "arrow.down.right").tag(BubbleCorner.bottomRight)
+            // Floating overlay corner
+            if showsFloatingControls {
+                let cornerLabel = style.layout == .faceWithScreen ? "Screen PiP corner" : "Camera corner"
+                InspectorRow(label: cornerLabel) {
+                    Picker(cornerLabel, selection: editor.styleBinding(\.bubbleCorner)) {
+                        Image(systemName: "arrow.up.left").tag(BubbleCorner.topLeft)
+                        Image(systemName: "arrow.up.right").tag(BubbleCorner.topRight)
+                        Image(systemName: "arrow.down.left").tag(BubbleCorner.bottomLeft)
+                        Image(systemName: "arrow.down.right").tag(BubbleCorner.bottomRight)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .frame(width: 132)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .frame(width: 132)
+            }
+
+            // Corner watermark (locked ON until €5 license is activated)
+            let license = WatermarkLicense.shared
+            let watermarkVisible = !license.isUnlocked || style.watermarkEnabled
+            VStack(spacing: 8) {
+                InspectorRow(label: "Watermark") {
+                    if license.isUnlocked {
+                        HStack(spacing: 6) {
+                            Button {
+                                showLicensePopover = true
+                            } label: {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("License active — click to manage")
+                            .popover(isPresented: $showLicensePopover, arrowEdge: .bottom) {
+                                WatermarkLicensePopover(license: license, editor: editor) {
+                                    showLicensePopover = false
+                                }
+                            }
+
+                            Toggle("Watermark", isOn: editor.styleBinding(\.watermarkEnabled))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+                    } else {
+                        Button {
+                            license.errorMessage = nil
+                            showUnlockSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text("Remove · €5")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(theme.isDark ? 0.22 : 0.14))
+                            )
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Watermark is on. One-time €5 license unlocks turning it off.")
+                    }
+                }
+
+                if watermarkVisible {
+                    InspectorRow(label: "Watermark corner") {
+                        Picker("Watermark corner", selection: editor.styleBinding(\.watermarkCorner)) {
+                            Image(systemName: "arrow.up.left").tag(BubbleCorner.topLeft)
+                            Image(systemName: "arrow.up.right").tag(BubbleCorner.topRight)
+                            Image(systemName: "arrow.down.left").tag(BubbleCorner.bottomLeft)
+                            Image(systemName: "arrow.down.right").tag(BubbleCorner.bottomRight)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .frame(width: 132)
+                    }
+                    sliderRow(
+                        "Watermark margin",
+                        value: editor.styleBinding(\.watermarkMargin),
+                        range: 0...120,
+                        readout: "\(Int(style.watermarkMargin)) px"
+                    )
+                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
+        .sheet(isPresented: $showUnlockSheet) {
+            WatermarkUnlockSheet(license: WatermarkLicense.shared, editor: editor) {
+                showUnlockSheet = false
+            }
+        }
     }
 
     private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, readout: String) -> some View {
@@ -552,11 +761,186 @@ private struct LookSection: View {
     private func color(_ c: [Double]) -> Color { Color(red: c[0], green: c[1], blue: c[2]) }
 }
 
+private struct WatermarkLicensePopover: View {
+    let license: WatermarkLicense
+    let editor: Editor
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.seal.fill")
+                    .foregroundStyle(.green)
+                Text("Watermark unlock active")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            if let stored = license.stored {
+                Text("Key: \(stored.displayKey)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            if let error = license.errorMessage {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            HStack {
+                if license.isValidating {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer()
+                Button("Deactivate on this Mac", role: .destructive) {
+                    Task {
+                        if await license.deactivate() {
+                            editor.refreshPreview()
+                            onClose()
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(license.isValidating)
+            }
+        }
+        .padding(12)
+        .frame(width: 240)
+        .onAppear { license.errorMessage = nil }
+    }
+}
+
+private struct WatermarkUnlockSheet: View {
+    let license: WatermarkLicense
+    let editor: Editor
+    let onDismiss: () -> Void
+
+    @ViewState private var keyInput = ""
+
+    private static let previewImage: NSImage? = {
+        let candidates: [URL?] = [
+            Bundle.main.url(forResource: "Watermark", withExtension: "png"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("Resources/Watermark.png"),
+        ]
+        for case let url? in candidates {
+            if let image = NSImage(contentsOf: url) { return image }
+        }
+        return nil
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                if let img = Self.previewImage {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(height: 36)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Remove the Gild watermark")
+                        .font(.headline)
+                    Text("One-time €5 purchase · yours forever")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            Text("Gild is free to use with a small corner watermark. Pay €5 once via Polar to unlock turning the watermark off on your recordings (works offline after activation).")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let checkoutURL = WatermarkLicense.Config.checkoutURL {
+                Button {
+                    NSWorkspace.shared.open(checkoutURL)
+                } label: {
+                    HStack {
+                        Spacer()
+                        Image(systemName: "arrow.up.right.square")
+                        Text("Get License Key — €5")
+                            .fontWeight(.semibold)
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            } else {
+                Text("Checkout is not configured in this build.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Already have a license key?")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    TextField("Paste license key…", text: $keyInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(license.isValidating)
+                        .onSubmit { submitKey() }
+                    Button {
+                        submitKey()
+                    } label: {
+                        if license.isValidating {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: 56)
+                        } else {
+                            Text("Activate")
+                                .frame(minWidth: 56)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(license.isValidating || keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let error = license.errorMessage {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Close") { onDismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(license.isValidating)
+            }
+        }
+        .padding(20)
+        .frame(width: 390)
+        .interactiveDismissDisabled(license.isValidating)
+    }
+
+    private func submitKey() {
+        let trimmed = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !license.isValidating else { return }
+        Task {
+            let ok = await license.activate(key: trimmed)
+            if ok {
+                editor.editStyle { $0.watermarkEnabled = false }
+                editor.refreshPreview()
+                onDismiss()
+            }
+        }
+    }
+}
+
 /// Crisp miniature 16:9 vector diagram for each `ClipLayout`.
 private struct LayoutPreviewIcon: View {
     let layout: ClipLayout
     let selected: Bool
     let theme: Theme
+    var swapSides = false
 
     var body: some View {
         let screenFill = selected
@@ -621,17 +1005,7 @@ private struct LayoutPreviewIcon: View {
                             .frame(width: (w - 8) * 0.36, height: h - 6)
                             .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
                     }
-                    .position(x: w / 2, y: h / 2)
-
-                case .sideBySideReversed:
-                    HStack(spacing: 2) {
-                        cameraTile(fill: cameraFill, iconSize: 7)
-                            .frame(width: (w - 8) * 0.36, height: h - 6)
-                            .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
-                        screenTile(fill: screenFill)
-                            .frame(width: (w - 8) * 0.64, height: h - 6)
-                            .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
-                    }
+                    .environment(\.layoutDirection, swapSides ? .rightToLeft : .leftToRight)
                     .position(x: w / 2, y: h / 2)
 
                 case .splitFiftyFifty:
@@ -643,6 +1017,7 @@ private struct LayoutPreviewIcon: View {
                             .frame(width: (w - 8) * 0.5, height: h - 6)
                             .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
                     }
+                    .environment(\.layoutDirection, swapSides ? .rightToLeft : .leftToRight)
                     .position(x: w / 2, y: h / 2)
 
                 case .faceWithScreen:
@@ -725,6 +1100,26 @@ private struct ExportSection: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
             }
+            InspectorRow(label: "Keep clips after export") {
+                Toggle("Keep clips after export", isOn: Binding(
+                    get: { editor.keepClipsAfterExport },
+                    set: { editor.keepClipsAfterExport = $0 }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+            .help("Keep recorded clips on disk after exporting instead of deleting the project")
+            InspectorRow(label: "Export .srt subtitles") {
+                Toggle("Export .srt subtitles", isOn: Binding(
+                    get: { editor.exportSRT },
+                    set: { editor.exportSRT = $0 }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+            .help("Save a matching .srt subtitle file alongside the exported MP4")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)

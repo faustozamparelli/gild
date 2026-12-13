@@ -50,6 +50,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
     private var configuration: CaptureConfiguration?
 
     // Capture-queue state.
+    private var activeStream: SCStream?
     private var captureBounds: CGRect?
     private var cursorRecorder: CursorRecorder?
     private var screenFormat: VideoFormat?
@@ -73,8 +74,26 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         try await configureStream(configuration)
     }
 
+    /// Stops live screen and camera capture while exporting so the Media Engine
+    /// is free for the export. `configure(_:)` restarts them cleanly afterward.
+    func pauseForExport() async {
+        queue.sync {
+            activeStream = nil
+            recent.removeAll()
+        }
+        if let stream {
+            self.stream = nil
+            try? await stream.stopCapture()
+        }
+        let session = cameraSession
+        if session.isRunning {
+            await Task.detached { session.stopRunning() }.value
+        }
+    }
+
     func shutdown() async {
         queue.sync {
+            activeStream = nil
             cursorRecorder?.cancel()
             cursorRecorder = nil
         }
@@ -86,14 +105,18 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
 
     private func configureStream(_ configuration: CaptureConfiguration) async throws {
         if let stream {
-            try? await stream.stopCapture()
+            queue.sync { activeStream = nil }
             self.stream = nil
+            try? await stream.stopCapture()
         }
         let filter = configuration.filter
         let config = SCStreamConfiguration()
         var format: VideoFormat?
         if configuration.mode.capturesScreen {
             let full = filter.contentRect.size
+            guard full.width >= 2, full.height >= 2 else {
+                throw CaptureError.stream("Selected window is minimized or closed.")
+            }
             let crop = min(max(0, configuration.topCrop), max(0, full.height - 100))
             let capturePoints: CGSize
             if crop > 0 {
@@ -103,11 +126,11 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
                 capturePoints = full
             }
             let size = Self.screenSize(points: capturePoints, scale: CGFloat(filter.pointPixelScale))
-            format = VideoFormat(width: size.width, height: size.height, frameRate: 60,
-                                 bitRate: size.width * size.height * 5)
+            format = VideoFormat(width: size.width, height: size.height, frameRate: 30,
+                                 bitRate: size.width * size.height * 3)
             config.width = size.width
             config.height = size.height
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
         } else {
             // Face mode needs the stream only for audio: keep video tiny and rare.
             config.width = 64
@@ -129,10 +152,18 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
         queue.sync {
+            activeStream = stream
             screenFormat = format
             recent[.screen] = nil
         }
-        try await stream.startCapture()
+        do {
+            try await stream.startCapture()
+        } catch {
+            queue.sync {
+                if activeStream === stream { activeStream = nil }
+            }
+            throw error
+        }
         self.stream = stream
     }
 
@@ -157,22 +188,29 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
             || !session.outputs.contains(cameraOutput)
             || queue.sync { cameraFormat == nil }
         if needsConfigure {
-            session.beginConfiguration()
-            if cameraInput?.device != device {
-                if let cameraInput { session.removeInput(cameraInput) }
-                let input = try AVCaptureDeviceInput(device: device)
-                guard session.canAddInput(input) else { throw CaptureError.missingSource("camera") }
-                session.addInput(input)
-                cameraInput = input
+            let format: VideoFormat
+            do {
+                session.beginConfiguration()
+                defer { session.commitConfiguration() }
+                if cameraInput?.device != device {
+                    if let cameraInput {
+                        session.removeInput(cameraInput)
+                        self.cameraInput = nil
+                    }
+                    let input = try AVCaptureDeviceInput(device: device)
+                    guard session.canAddInput(input) else { throw CaptureError.missingSource("camera") }
+                    session.addInput(input)
+                    cameraInput = input
+                }
+                if !session.outputs.contains(cameraOutput) {
+                    cameraOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+                    cameraOutput.alwaysDiscardsLateVideoFrames = true
+                    cameraOutput.setSampleBufferDelegate(self, queue: queue)
+                    guard session.canAddOutput(cameraOutput) else { throw CaptureError.missingSource("camera output") }
+                    session.addOutput(cameraOutput)
+                }
+                format = try Self.selectCameraFormat(device)
             }
-            if !session.outputs.contains(cameraOutput) {
-                cameraOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
-                cameraOutput.alwaysDiscardsLateVideoFrames = true
-                cameraOutput.setSampleBufferDelegate(self, queue: queue)
-                if session.canAddOutput(cameraOutput) { session.addOutput(cameraOutput) }
-            }
-            let format = try Self.selectCameraFormat(device)
-            session.commitConfiguration()
             let clock = session.synchronizationClock
             queue.sync {
                 cameraFormat = format
@@ -199,15 +237,15 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
             ?? candidates.max(by: { size($0).width < size($1).width }) ?? device.formats.first
         else { throw CaptureError.missingSource("camera format") }
         let maxRate = best.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 30
-        let fps = Int(min(30, maxRate))
+        let fps = max(1, Int(min(30, maxRate)))
         try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
         device.activeFormat = best
         let frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
         if best.videoSupportedFrameRateRanges.contains(where: { $0.minFrameDuration <= frameDuration && frameDuration <= $0.maxFrameDuration }) {
             device.activeVideoMinFrameDuration = frameDuration
             device.activeVideoMaxFrameDuration = frameDuration
         }
-        device.unlockForConfiguration()
         let d = size(best)
         return VideoFormat(width: Int(d.width), height: Int(d.height), frameRate: fps,
                            bitRate: Int(d.width) * Int(d.height) * 4)
@@ -284,6 +322,9 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         writer.finalize(heldFrames: held, completion: done)
     }
 
+    /// Whether a clip file is being written (false after a writer failure).
+    var isWritingClip: Bool { queue.sync { current != nil } }
+
     /// Drops the clip being written and deletes its file.
     func cancelClip() {
         queue.sync {
@@ -338,7 +379,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         }
         for writer in finishing {
             writer.append(buffer, role: role)
-            if writer.isReadyToFinalize { finalize(writer) }
+            if writer.isReadyToFinalize || writer.failure != nil { finalize(writer) }
         }
     }
 
@@ -362,6 +403,16 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
                     let n = Int(audioBuffer.mDataByteSize) / 4
                     for i in 0..<n {
                         let v = abs(samples[i])
+                        peak = max(peak, v)
+                        sum += v * v
+                    }
+                    count += n
+                } else if asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0, asbd.mBitsPerChannel == 32 {
+                    let samples = data.assumingMemoryBound(to: Int32.self)
+                    let n = Int(audioBuffer.mDataByteSize) / 4
+                    let scale: Float = 2_147_483_648.0
+                    for i in 0..<n {
+                        let v = abs(Float(samples[i]) / scale)
                         peak = max(peak, v)
                         sum += v * v
                     }
@@ -396,7 +447,17 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
     // MARK: Errors
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        report("Screen capture stopped: \(error.localizedDescription)")
+        queue.async { [weak self] in
+            guard let self, self.activeStream === stream else { return }
+            self.activeStream = nil
+            // The clip being written (if any) is kept: the app finishes it
+            // with `finishClip` like a normal stop, so the footage survives.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.stream === stream { self.stream = nil }
+                self.onError?("Screen capture stopped: \(error.localizedDescription)")
+            }
+        }
     }
 
     private func report(_ message: String) {

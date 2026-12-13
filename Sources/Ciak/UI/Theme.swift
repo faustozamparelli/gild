@@ -31,6 +31,8 @@ struct WindowChromeConfigurator: NSViewRepresentable {
 
     final class ChromeView: NSView {
         var colorScheme: ColorScheme
+        private weak var observedWindow: NSWindow?
+        private var observers: [NSObjectProtocol] = []
 
         init(colorScheme: ColorScheme) {
             self.colorScheme = colorScheme
@@ -39,16 +41,52 @@ struct WindowChromeConfigurator: NSViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("not used") }
 
+        deinit {
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            observeWindow(window)
             apply()
+        }
+
+        private func observeWindow(_ newWindow: NSWindow?) {
+            guard observedWindow !== newWindow else { return }
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            observers.removeAll()
+            observedWindow = newWindow
+            guard let newWindow else { return }
+            let names: [Notification.Name] = [
+                NSWindow.didExitFullScreenNotification,
+                NSWindow.didDeminiaturizeNotification,
+            ]
+            for name in names {
+                let token = NotificationCenter.default.addObserver(
+                    forName: name,
+                    object: newWindow,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.apply()
+                    }
+                }
+                observers.append(token)
+            }
         }
 
         func apply() {
             guard let window else { return }
+            observeWindow(window)
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
-            window.styleMask.insert(.fullSizeContentView)
+            if !window.styleMask.contains(.fullSizeContentView) {
+                window.styleMask.insert(.fullSizeContentView)
+            }
             window.isMovableByWindowBackground = false
             for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
                 window.standardWindowButton(button)?.isHidden = true
@@ -69,7 +107,11 @@ struct WindowDragArea: NSViewRepresentable {
         override var mouseDownCanMoveWindow: Bool { true }
 
         override func mouseDown(with event: NSEvent) {
-            window?.performDrag(with: event)
+            if event.clickCount == 2 {
+                window?.performZoom(nil)
+            } else {
+                window?.performDrag(with: event)
+            }
         }
     }
 }

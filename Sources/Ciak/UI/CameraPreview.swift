@@ -14,15 +14,16 @@ struct CameraPreview: NSViewRepresentable {
     }
 
     func updateNSView(_ view: PreviewView, context: Context) {
-        if view.previewLayer.session !== session {
-            view.previewLayer.session = session
-        }
+        view.setSession(session)
         view.setMirrored(mirrored)
     }
 
     final class PreviewView: NSView {
         let previewLayer: AVCaptureVideoPreviewLayer
         private var mirrored = true
+        private weak var observedSession: AVCaptureSession?
+        private var sessionObserver: NSObjectProtocol?
+        private var connectionObservation: NSKeyValueObservation?
 
         init(session: AVCaptureSession) {
             previewLayer = AVCaptureVideoPreviewLayer(session: session)
@@ -31,9 +32,51 @@ struct CameraPreview: NSViewRepresentable {
             wantsLayer = true
             layer?.backgroundColor = NSColor.black.cgColor
             layer?.addSublayer(previewLayer)
+            observeSession(session)
+            connectionObservation = previewLayer.observe(\.connection, options: [.new]) { [weak self] _, _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self?.applyLayerGeometry() }
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated { self?.applyLayerGeometry() }
+                    }
+                }
+            }
         }
 
         required init?(coder: NSCoder) { fatalError("not used") }
+
+        deinit {
+            if let sessionObserver {
+                NotificationCenter.default.removeObserver(sessionObserver)
+            }
+            connectionObservation?.invalidate()
+        }
+
+        func setSession(_ session: AVCaptureSession) {
+            if previewLayer.session !== session {
+                previewLayer.session = session
+            }
+            observeSession(session)
+        }
+
+        private func observeSession(_ session: AVCaptureSession) {
+            guard observedSession !== session else { return }
+            if let sessionObserver {
+                NotificationCenter.default.removeObserver(sessionObserver)
+                self.sessionObserver = nil
+            }
+            observedSession = session
+            sessionObserver = NotificationCenter.default.addObserver(
+                forName: AVCaptureSession.didStartRunningNotification,
+                object: session,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.applyLayerGeometry()
+                }
+            }
+        }
 
         func setMirrored(_ value: Bool) {
             mirrored = value

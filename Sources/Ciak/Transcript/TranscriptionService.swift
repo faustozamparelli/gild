@@ -34,6 +34,8 @@ final class TranscriptionService {
 
     private(set) var statuses: [FileKey: Status] = [:]
     private(set) var transcripts: [FileKey: ClipTranscript] = [:]
+    /// Incremented whenever `transcripts` changes, so UI and captions see in-place edits.
+    private(set) var revision: Int = 0
     private(set) var modelState: ModelState = .unknown
     /// True while the recorder is recording: queued work waits, so recording
     /// stays as light as possible.
@@ -56,6 +58,12 @@ final class TranscriptionService {
         var clipFileName: String { key.fileName }
     }
 
+    private struct WatchSignature: Equatable {
+        var projectID: UUID?
+        var phase: AppState.Phase
+        var completeFiles: Set<FileKey>
+    }
+
     @ObservationIgnored private var queue: [Job] = []
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var unloadTask: Task<Void, Never>?
@@ -64,17 +72,54 @@ final class TranscriptionService {
     @ObservationIgnored var idleUnloadSeconds: TimeInterval = 120
     /// The recorder's project last seen by `watch`.
     @ObservationIgnored private var watchedProjectID: UUID?
+    @ObservationIgnored private var lastWatchSignature: WatchSignature?
+    @ObservationIgnored private var loadingKeys: Set<FileKey> = []
+    @ObservationIgnored private var projectEpoch: [UUID: Int] = [:]
 
     func status(of clip: Clip, in projectID: UUID) -> Status? { statuses[FileKey(projectID: projectID, fileName: clip.fileName)] }
     func transcript(of clip: Clip, in projectID: UUID) -> ClipTranscript? {
         transcripts[FileKey(projectID: projectID, fileName: clip.fileName)]
     }
 
+    func hasPendingJobs(for projectID: UUID, clipFileNames: Set<String>) -> Bool {
+        clipFileNames.contains { fileName in
+            let key = FileKey(projectID: projectID, fileName: fileName)
+            if loadingKeys.contains(key) { return true }
+            let status = statuses[key]
+            return status == .queued || status == .transcribing
+        }
+    }
+
     /// Replaces the in-memory transcript for a clip file (used by visual self-tests).
     func setTranscript(_ transcript: ClipTranscript, projectID: UUID) {
         let key = FileKey(projectID: projectID, fileName: transcript.clipFileName)
+        loadingKeys.remove(key)
         transcripts[key] = transcript
         statuses[key] = .done
+        revision += 1
+    }
+
+    /// Drops any queued work and cached transcript state for a discarded take.
+    func discard(fileName: String, in projectID: UUID) {
+        let key = FileKey(projectID: projectID, fileName: fileName)
+        queue.removeAll { $0.key == key }
+        loadingKeys.remove(key)
+        statuses[key] = nil
+        if transcripts.removeValue(forKey: key) != nil {
+            revision += 1
+        }
+    }
+
+    /// Updates a single word in memory and rewrites the sidecar file.
+    func updateWord(at wordIndex: Int, to newText: String, clipFileName: String, projectID: UUID, projectFolder: URL) {
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = FileKey(projectID: projectID, fileName: clipFileName)
+        guard !trimmed.isEmpty, var transcript = transcripts[key], transcript.words.indices.contains(wordIndex) else { return }
+        transcript.words[wordIndex].text = trimmed
+        transcript.text = transcript.words.map(\.text).joined(separator: " ")
+        transcripts[key] = transcript
+        revision += 1
+        try? TranscriptFiles.write(transcript, to: TranscriptFiles.url(clipFileName: clipFileName, projectFolder: projectFolder))
     }
 
     /// Loads the transcripts already on disk for the project's finished files
@@ -82,16 +127,53 @@ final class TranscriptionService {
     /// already knows are skipped.
     func load(project: Project, store: ProjectStore = ProjectStore()) {
         let folder = store.folder(for: project.id)
+        let epoch = projectEpoch[project.id, default: 0]
+        var pendingReads: [(key: FileKey, clipURL: URL, sidecar: URL)] = []
+
         for clip in project.clips where clip.status == .complete && !clip.isDeleted {
             let key = FileKey(projectID: project.id, fileName: clip.fileName)
-            guard statuses[key] == nil else { continue }
+            guard statuses[key] == nil, !loadingKeys.contains(key) else { continue }
             let sidecar = TranscriptFiles.url(clipFileName: clip.fileName, projectFolder: folder)
-            if let transcript = TranscriptFiles.read(sidecar) {
-                transcripts[key] = transcript
-                statuses[key] = .done
+            let clipURL = store.clipURL(clip, in: project)
+            if FileManager.default.fileExists(atPath: sidecar.path) {
+                loadingKeys.insert(key)
+                pendingReads.append((key: key, clipURL: clipURL, sidecar: sidecar))
             } else {
-                enqueue(Job(key: key, clipURL: store.clipURL(clip, in: project), sidecarURL: sidecar))
+                enqueue(Job(key: key, clipURL: clipURL, sidecarURL: sidecar))
             }
+        }
+
+        guard !pendingReads.isEmpty else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            for item in pendingReads {
+                let transcript = TranscriptFiles.read(item.sidecar)
+                await self?.applyLoadedTranscript(
+                    transcript,
+                    key: item.key,
+                    clipURL: item.clipURL,
+                    sidecar: item.sidecar,
+                    epoch: epoch
+                )
+            }
+        }
+    }
+
+    private func applyLoadedTranscript(
+        _ transcript: ClipTranscript?,
+        key: FileKey,
+        clipURL: URL,
+        sidecar: URL,
+        epoch: Int
+    ) {
+        guard projectEpoch[key.projectID, default: 0] == epoch,
+              loadingKeys.remove(key) != nil,
+              statuses[key] == nil else { return }
+        if let transcript {
+            transcripts[key] = transcript
+            statuses[key] = .done
+            revision += 1
+        } else {
+            enqueue(Job(key: key, clipURL: clipURL, sidecarURL: sidecar))
         }
     }
 
@@ -111,6 +193,15 @@ final class TranscriptionService {
         let (project, phase) = withObservationTracking { (state.project, state.phase) } onChange: { [weak self] in
             Task { @MainActor in self?.watch(state) }
         }
+        let completeFiles = project.map { project in
+            Set(project.clips.lazy.filter { $0.status == .complete && !$0.isDeleted }.map {
+                FileKey(projectID: project.id, fileName: $0.fileName)
+            })
+        } ?? []
+        let signature = WatchSignature(projectID: project?.id, phase: phase, completeFiles: completeFiles)
+        guard signature != lastWatchSignature else { return }
+        lastWatchSignature = signature
+
         if let old = watchedProjectID, old != project?.id { forget(projectID: old) }
         watchedProjectID = project?.id
         let held = phase == .recording
@@ -122,9 +213,15 @@ final class TranscriptionService {
     }
 
     private func forget(projectID: UUID) {
+        projectEpoch[projectID, default: 0] += 1
+        loadingKeys = loadingKeys.filter { $0.projectID != projectID }
         queue.removeAll { $0.key.projectID == projectID }
         statuses = statuses.filter { $0.key.projectID != projectID }
+        let oldCount = transcripts.count
         transcripts = transcripts.filter { $0.key.projectID != projectID }
+        if transcripts.count != oldCount {
+            revision += 1
+        }
     }
 
     /// Downloads the speech model into FluidAudio's shared folder, then
@@ -148,6 +245,7 @@ final class TranscriptionService {
     // MARK: Queue
 
     private func enqueue(_ job: Job) {
+        loadingKeys.remove(job.key)
         queue.removeAll { $0.key == job.key }
         queue.append(job)
         statuses[job.key] = .queued
@@ -196,6 +294,7 @@ final class TranscriptionService {
         case .success(let (transcript, run)):
             transcripts[job.key] = transcript
             statuses[job.key] = .done
+            revision += 1
             runs.append(run)
         case .failure(TranscriptError.modelMissing):
             modelState = .missing
@@ -246,6 +345,9 @@ final class TranscriptionService {
                 transcript.language = TranscriptText.guessLanguage(transcript.words)
                 run.loadSeconds = timing.loadSeconds
                 run.transcribeSeconds = timing.transcribeSeconds
+            }
+            guard FileManager.default.fileExists(atPath: job.clipURL.path) else {
+                throw CancellationError()
             }
             try TranscriptFiles.write(transcript, to: job.sidecarURL)
             return .success((transcript, run))

@@ -9,12 +9,12 @@
 </p>
 
 <p align="center">
-  ScreenCaptureKit &middot; AVFoundation &middot; Core Image &amp; Metal &middot; SwiftUI/AppKit &middot; macOS 15+
+  ScreenCaptureKit &middot; AVFoundation &middot; Core Image &amp; Metal &middot; SwiftUI/AppKit &middot; Apple Silicon (macOS 15+)
 </p>
 
 ---
 
-If you like the polished look of **Screen Studio** or came across **OpenScreen** (whose original repository was archived) and want a fast, native macOS alternative — built from scratch with Apple frameworks, no Electron, no subscriptions, and no watermarks — **Gild** (working code name Ciak) is my take on it.
+If you like the polished look of **Screen Studio** or came across **OpenScreen** (whose original repository was archived) and want a fast, native macOS alternative — built from scratch with Apple frameworks, no Electron, and no subscriptions (free to use with a small corner watermark; €5 one-time to remove it) — **Gild** (working code name Ciak) is my take on it.
 
 One borderless window handles recording, cutting, layouts, auto-zoom, on-device transcription, captions, and hardware MP4 export. Zero image processing happens while recording, so your Mac stays cool and frames stay smooth.
 
@@ -29,10 +29,30 @@ One borderless window handles recording, cutting, layouts, auto-zoom, on-device 
 - **One-window multi-take recording**: Record **Face**, **Face + Screen**, or **Screen** (a full display or a single window) with camera, microphone, and system audio synced on one host clock. Every **Stop** drops the finished clip straight onto the timeline; **Discard last** removes bad takes immediately.
 - **Clean display capture toggles**: Excludes Gild's own window by default, with toggles to show or hide/crop the **macOS menu bar (and MacBook notch strip)**, **Dock &amp; ⌘Tab switcher**, **Notifications**, **Control Center &amp; Spotlight**, and **mouse cursor**.
 - **Calm, click-driven Auto-Zoom &amp; pan**: Records lightweight cursor telemetry alongside screen clips (no Accessibility permission needed; never active in Face-only mode). Smoothly zooms onto clicks with **Subtle / Medium / Strong** depth and two motion modes — **Steady** (locks calmly onto clicks so waving your mouse while talking never shakes the screen) and **Follow** (deadzone panning with automatic pullback on rapid sweeps) — and can be toggled on or off **per clip** after recording.
-- **9 GPU-composited layouts &amp; studio look**: `Face`, `Face framed`, `Screen`, `Screen + face` (bubble), `Screen + card` (16:9 PiP), `Side by side`, `Face + screen`, `Split 50/50`, and `Face + screen PiP` — with gradients, solid colors, custom background photos, padding, rounded corners, directional studio drop shadows, persistent camera flip, and a live preview that matches the exported MP4 frame for frame.
-- **On-device transcripts, silence cutting &amp; burned-in captions**: Transcribes finished clips locally in the background using Parakeet TDT 0.6B v3 (via FluidAudio, English and Italian, no cloud uploads). The hideable transcript panel follows the currently playing clip and word, detects pauses and fillers for one-click cutting, and toggles **burned-in on-screen captions** in both preview and export.
-- **Fast keyboard-first editing**: Trim the clip under the playhead even when nothing is selected, `Shift`-click ranges or `⌘`-click clips for batch speed/layout/auto-zoom edits, adjust speed (`1×` to `2×`, pitch preserved), and undo non-destructively.
-- **Hardware MP4 export**: Exports `1920×1080` 30 fps H.264 High or HEVC with AAC 48 kHz stereo audio and `faststart`.
+- **8 GPU-composited layouts &amp; studio look**: `Face`, `Face framed`, `Screen`, `Screen + face` (bubble), `Screen + card` (16:9 PiP), `Side by side` and `Split 50/50` (with a swap-sides switch), and `Face + screen PiP` — with 13 rich gradients, 3 clean solids, custom background photos, padding, rounded corners, directional studio drop shadows, persistent camera flip, customizable corner watermark (removable with a €5 one-time license), and a live 1080p preview that matches the exported MP4 frame for frame.
+- **On-device transcripts, reversible cuts &amp; background-matched captions**: Transcribes finished clips locally in the background using Parakeet TDT 0.6B v3 (via FluidAudio, English and Italian, no cloud uploads). The hideable transcript panel follows the currently playing clip and word, detects pauses and fillers for one-click cutting (with individual inline restore chips so any cut can be reversed in one click), supports inline word editing, and toggles **burned-in on-screen captions** whose active-word highlight automatically matches your background color (plus optional `.srt` sidecar export).
+- **Fast keyboard-first editing**: Trim the clip under the playhead even when nothing is selected, `Shift`-click ranges or `⌘`-click clips for batch speed/layout/auto-zoom edits, reorder clips by drag or `⌥←`/`⌥→`, adjust speed (`1×` to `1.75×`, speech pitch preserved, with optional default speed for future clips), and undo/redo non-destructively.
+- **Menu bar &amp; global hotkeys**: Record from any app via the menu bar item or global shortcuts (`⌃⌥⌘R` to record/stop, `⌃⌥⌘D` to discard an active take).
+- **Hardware MP4 export**: Exports `1920×1080` 30 fps H.264 High or HEVC with AAC 48 kHz stereo audio, `faststart`, and optional `.srt` subtitles.
+
+## Install
+
+Requires **Apple Silicon** and **macOS 15 (Sequoia) or later**.
+
+### Homebrew (recommended)
+
+```sh
+brew install --cask faustozamparelli/tap/gild
+```
+
+### Direct download
+
+Download `Gild-<version>-macos-arm64.zip` from [GitHub Releases](https://github.com/faustozamparelli/gild/releases), unzip, and move `Gild.app` to `/Applications`.
+
+> **First launch (ad-hoc signed build):** macOS may block an unnotarized download on first open. Open **System Settings → Privacy &amp; Security** and click **Open Anyway**, or run:
+> ```sh
+> xattr -dr com.apple.quarantine /Applications/Gild.app
+> ```
 
 ## What's intentionally left out
 
@@ -58,20 +78,24 @@ Gild is opinionated so it stays fast, readable, and easy to use:
 | `V` | Switch edited video / live camera preview |
 | `Shift + Click` / `⌘ + Click` | Select clip range / toggle clip in selection |
 | `⌘A` / `Esc` | Select all clips / clear selection |
+| `⌥←` / `⌥→` | Reorder selected clip left / right |
 | `Delete` | Delete selected clip(s) |
-| `⌘Z` | Undo |
-| `⌘⇧R` | Record / Stop |
+| `⌘Z` / `⌘⇧Z` | Undo / Redo |
+| `⌘N` | New project |
+| `⌘E` | Export MP4 |
+| `⌘⇧R` | Record / Stop (in-app) |
+| `⌃⌥⌘R` / `⌃⌥⌘D` | Global Record / Stop &amp; Discard active take |
 
 ## Build and run
 
-Requires macOS 15+ and only the Apple Command Line Tools (Swift 6) — no Xcode project or third-party GUI frameworks needed.
+Requires **Apple Silicon**, **macOS 15+**, and Apple Command Line Tools (Swift 6) — no Xcode project or third-party GUI frameworks needed.
 
 ```sh
-scripts/build.sh   # release build, assembles and signs build/Gild.app
+scripts/build.sh   # release build, strips symbols, assembles & signs build/Gild.app
 scripts/run.sh     # builds, then opens the app
 ```
 
-The app is signed with the local identity `"Ciak Local Signing"` and bundle id `dev.ciak.Ciak` so macOS screen, camera, and microphone permissions persist across rebuilds. Launch it through `open` (running the raw binary directly from a shell fails with a screen capture permission error).
+By default `scripts/build.sh` ad-hoc signs (`-`) with bundle id `com.faustozamparelli.gild` (set `GILD_SIGNING_IDENTITY="Your Signing Cert"` to keep TCC permissions across local rebuilds or notarize releases). Launch it through `open` so macOS grants screen, camera, and microphone permissions.
 
 ## Contributing
 
@@ -81,9 +105,9 @@ Pull requests, bug reports, and ideas are welcome — Gild is free to use and bu
 
 ### How recordings are stored
 
-Each project lives in `~/Library/Application Support/Ciak/Projects/<uuid>/` with `project.json`, `clips/clip-0001.mov`, `clips/clip-0002.mov`, ..., plus optional `transcripts/<clip>.json` and `cursor/<clip>.json` sidecars. Each **Stop** ends a clip. A clip is one QuickTime movie with one track per source in the order listed in `tracks` (screen, camera, system audio, microphone), all sharing the host clock so they start and end together.
+Each project lives in `~/Library/Application Support/Gild/Projects/<uuid>/` (or your chosen custom folder from the **Projects** popover) with `project.json`, `clips/clip-0001.mov`, `clips/clip-0002.mov`, ..., plus optional `transcripts/<clip>.json` and `cursor/<clip>.json` sidecars. Each **Stop** ends a clip. A clip is one QuickTime movie with one track per source in the order listed in `tracks` (screen, camera, system audio, microphone), all sharing the host clock so they start and end together.
 
-Edits never touch the recorded movies. Each entry in `clips` plays `trimIn..trimOut` minus `cuts` at `speed`, with optional `layoutOverride` and `autoZoomOverride`; splitting creates two entries referencing the same file. Deleting an entry in the editor keeps its file for undo; files are removed on **Discard last** or after a successful export (a failed export keeps them). New fields decode with defaults, so older `project.json` files continue to open.
+Edits never touch the recorded movies. Each entry in `clips` plays `trimIn..trimOut` minus `cuts` at `speed`, with optional `layoutOverride` and `autoZoomOverride`; splitting creates two entries referencing the same file. Deleting an entry in the editor keeps its file for undo; recorded clips are kept after export by default (toggle **Keep clips after export** off to clean them up automatically). New fields decode with defaults, so older `project.json` files continue to open.
 
 ### Transcripts
 
@@ -110,4 +134,4 @@ Self-tests never record your real screen — they open a small green window with
 
 ## License
 
-Copyright (c) 2026 Fausto Zamparelli. All rights reserved. See [LICENSE](LICENSE).
+Free to use under the Gild Source-Available Free Use License — see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).

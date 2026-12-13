@@ -62,7 +62,7 @@ enum TranscriptFiles {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         }
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(transcript).write(to: url, options: .atomic)
     }

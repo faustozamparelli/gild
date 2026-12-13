@@ -19,14 +19,28 @@ struct TranscriptSlot: View {
                     project: project,
                     activeClipID: activeClipID,
                     activeWordIndex: activeWordIndex,
+                    canEdit: editor.canEdit,
                     store: editor.state.store,
+                    minSilence: Binding(get: { editor.minSilence }, set: { editor.minSilence = $0 }),
+                    unticked: Binding(get: { editor.untickedFindings }, set: { editor.untickedFindings = $0 }),
                     onCut: { id, ranges in editor.applyCuts(clipID: id, ranges: ranges) },
+                    onRestoreCut: { id, range in editor.restoreCut(clipID: id, range: range) },
+                    onClearCuts: { id in editor.clearAllCuts(clipID: id) },
                     onSeek: { id, seconds in
                         // The entry that plays that moment of the file (a split file has several).
                         guard let shown = project.clips.first(where: { $0.id == id }) else { return }
                         let clip = project.editedClips.first { $0.fileName == shown.fileName && $0.plays(seconds) } ?? shown
                         guard let start = editor.startTime(of: clip.id) else { return }
                         editor.player.seek(to: start + clip.editedOffset(ofSourceTime: seconds))
+                    },
+                    onEditWord: { clip, wordIndex, newText in
+                        TranscriptionService.shared.updateWord(
+                            at: wordIndex,
+                            to: newText,
+                            clipFileName: clip.fileName,
+                            projectID: project.id,
+                            projectFolder: editor.state.store.folder(for: project.id)
+                        )
                     },
                     onClose: { editor.toggleTranscript() }
                 )
@@ -37,12 +51,12 @@ struct TranscriptSlot: View {
         }
         .onAppear {
             attachTimeListener()
+            updatePlaybackState(at: editor.player.time)
         }
         .onDisappear {
             detachTimeListener()
         }
-        .onChange(of: service.transcripts.count) { _, _ in
-            editor.refreshCaptionsIfNeeded()
+        .onChange(of: service.revision) { _, _ in
             updatePlaybackState(at: editor.player.time)
         }
         .onChange(of: editor.project?.editedClips) { _, _ in
@@ -52,8 +66,16 @@ struct TranscriptSlot: View {
 
     private func attachTimeListener() {
         detachTimeListener()
-        timeListenerID = editor.player.addTimeListener { time in
-            updatePlaybackState(at: time)
+        let activeClipBinding = $activeClipID
+        let activeWordBinding = $activeWordIndex
+        timeListenerID = editor.player.addTimeListener { [weak editor] time in
+            guard let editor else { return }
+            Self.updatePlaybackState(
+                at: time,
+                editor: editor,
+                activeClipID: activeClipBinding,
+                activeWordIndex: activeWordBinding
+            )
         }
     }
 
@@ -65,9 +87,23 @@ struct TranscriptSlot: View {
     }
 
     private func updatePlaybackState(at time: Double) {
+        Self.updatePlaybackState(
+            at: time,
+            editor: editor,
+            activeClipID: $activeClipID,
+            activeWordIndex: $activeWordIndex
+        )
+    }
+
+    private static func updatePlaybackState(
+        at time: Double,
+        editor: Editor,
+        activeClipID: Binding<UUID?>,
+        activeWordIndex: Binding<Int?>
+    ) {
         guard let project = editor.project else {
-            if activeClipID != nil { activeClipID = nil }
-            if activeWordIndex != nil { activeWordIndex = nil }
+            if activeClipID.wrappedValue != nil { activeClipID.wrappedValue = nil }
+            if activeWordIndex.wrappedValue != nil { activeWordIndex.wrappedValue = nil }
             return
         }
         let clips = project.editedClips
@@ -86,23 +122,65 @@ struct TranscriptSlot: View {
         let newClipID = foundClip?.id
         var newWordIndex: Int?
         if let clip = foundClip,
-           let transcript = service.transcript(of: clip, in: project.id) {
+           let transcript = TranscriptionService.shared.transcript(of: clip, in: project.id) {
             let sourceTime = clip.sourceTime(atEditedOffset: offset)
             newWordIndex = Self.wordIndex(at: sourceTime, in: transcript, clip: clip)
         }
-        if activeClipID != newClipID { activeClipID = newClipID }
-        if activeWordIndex != newWordIndex { activeWordIndex = newWordIndex }
+        if activeClipID.wrappedValue != newClipID { activeClipID.wrappedValue = newClipID }
+        if activeWordIndex.wrappedValue != newWordIndex { activeWordIndex.wrappedValue = newWordIndex }
+    }
+
+    private static func isPlayed(_ time: Double, in ranges: [ClipRange]) -> Bool {
+        var lo = 0
+        var hi = ranges.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if ranges[mid].end <= time {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        guard lo < ranges.count else { return false }
+        return time >= ranges[lo].start && time < ranges[lo].end
     }
 
     private static func wordIndex(at sourceTime: Double, in transcript: ClipTranscript, clip: Clip) -> Int? {
         let words = transcript.words
-        if let exact = words.firstIndex(where: { word in
-            clip.plays((word.start + word.end) / 2) && sourceTime + 1e-6 >= word.start && sourceTime < word.end
-        }) {
-            return exact
+        guard !words.isEmpty else { return nil }
+        let ranges = clip.keptRanges
+        guard !ranges.isEmpty else { return nil }
+
+        let eps = 1e-6
+        // Words are sorted by `start`; find the first word starting after `sourceTime + eps`.
+        var lo = 0
+        var hi = words.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if words[mid].start <= sourceTime + eps {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
         }
-        return words.lastIndex(where: { word in
-            clip.plays((word.start + word.end) / 2) && sourceTime >= word.start - 1e-6 && sourceTime <= word.end + 1e-6
-        })
+
+        // Scan backward across candidates covering `sourceTime` (typically 1–2 words).
+        var exactMatch: Int?
+        var fallbackMatch: Int?
+        var index = lo - 1
+        while index >= 0 {
+            let word = words[index]
+            if word.end < sourceTime - eps { break }
+            if isPlayed((word.start + word.end) / 2, in: ranges) {
+                if sourceTime < word.end {
+                    exactMatch = index
+                }
+                if fallbackMatch == nil {
+                    fallbackMatch = index
+                }
+            }
+            index -= 1
+        }
+        return exactMatch ?? fallbackMatch
     }
 }
