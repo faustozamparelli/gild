@@ -46,21 +46,21 @@ brew trust --cask faustozamparelli/tap/gild
 brew install --cask faustozamparelli/tap/gild
 ```
 
-Homebrew asks you to trust casks from third-party taps once; `brew upgrade` then keeps Gild up to date.
+Homebrew asks you to trust casks from third-party taps once; `brew upgrade` then keeps Gild up to date. Gild isn't notarized by Apple yet, so the cask clears macOS's download mark after each install and upgrade: Gild opens straight away, without the *could not verify* warning.
 
 ### Direct download
 
 Download `Gild-<version>-macos-arm64.zip` from [GitHub Releases](https://github.com/faustozamparelli/gild/releases), unzip, and move `Gild.app` to `/Applications`.
 
-### First launch
+### First launch (direct download)
 
-Gild isn't notarized by Apple yet (that needs a paid developer account), so the first time you open it macOS says it *could not verify Gild is free of malware* and offers **Move to Trash** or **Done**:
+Gild isn't notarized by Apple yet (that needs a paid developer account), so the first time you open a downloaded copy macOS says it *could not verify Gild is free of malware* and offers **Move to Trash** or **Done**:
 
 1. Click **Done** — not Move to Trash.
 2. Open **System Settings → Privacy & Security**, scroll to the bottom and click **Open Anyway** next to "Gild was blocked".
 3. Confirm with **Open Anyway** and your password or Touch ID.
 
-If macOS asks again after an update, repeat the same steps. Prefer the terminal? `xattr -dr com.apple.quarantine /Applications/Gild.app` does the same.
+If macOS asks again after you download a new version, repeat the same steps. Prefer the terminal? `xattr -dr com.apple.quarantine /Applications/Gild.app` does the same.
 
 ## What's intentionally left out
 
