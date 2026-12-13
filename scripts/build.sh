@@ -5,7 +5,7 @@
 #   VERSION                CFBundleShortVersionString (default: from VERSION)
 #   BUILD                  CFBundleVersion (default: from VERSION)
 #   GILD_SIGNING_IDENTITY  codesign identity. Default: the local self-signed
-#                          "Ciak Local Signing" cert if it is in the keychain
+#                          "Gild Signing" cert if it is in the keychain
 #                          (keeps macOS screen/camera/mic permissions across
 #                          rebuilds and updates), otherwise "-" (ad-hoc).
 #                          A "Developer ID Application" identity enables the
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.."
 read -r file_version file_build < "$(dirname "$0")/../VERSION"
 VERSION="${VERSION:-$file_version}"
 BUILD="${BUILD:-$file_build}"
-LOCAL_IDENTITY="Ciak Local Signing"
+LOCAL_IDENTITY="Gild Signing"
 if [ -n "${GILD_SIGNING_IDENTITY:-}" ]; then
     SIGNING_IDENTITY="$GILD_SIGNING_IDENTITY"
 elif security find-certificate -c "$LOCAL_IDENTITY" >/dev/null 2>&1; then

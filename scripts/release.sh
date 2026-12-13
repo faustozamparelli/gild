@@ -12,11 +12,11 @@ BUILD="${BUILD:-$file_build}"
 
 VERSION="$VERSION" BUILD="$BUILD" ./scripts/build.sh
 
-# Public builds need a stable signature ("Ciak Local Signing" or a Developer
+# Public builds need a stable signature ("Gild Signing" or a Developer
 # ID): an ad-hoc one changes every build, so users would lose their screen,
 # camera and microphone permissions on each update.
 if codesign -dv build/Gild.app 2>&1 | grep -q "Signature=adhoc"; then
-    echo "error: build/Gild.app is ad-hoc signed. Install the \"Ciak Local Signing\" certificate or set GILD_SIGNING_IDENTITY to a Developer ID, then run again." >&2
+    echo "error: build/Gild.app is ad-hoc signed. Install the \"Gild Signing\" certificate or set GILD_SIGNING_IDENTITY to a Developer ID, then run again." >&2
     exit 1
 fi
 
