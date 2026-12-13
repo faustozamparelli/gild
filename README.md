@@ -42,14 +42,17 @@ Requires **Apple Silicon** and **macOS 15 (Sequoia) or later**.
 ### Homebrew (recommended)
 
 ```sh
+brew trust --cask faustozamparelli/tap/gild
 brew install --cask faustozamparelli/tap/gild
 ```
+
+Homebrew asks you to trust casks from third-party taps once; `brew upgrade` then keeps Gild up to date.
 
 ### Direct download
 
 Download `Gild-<version>-macos-arm64.zip` from [GitHub Releases](https://github.com/faustozamparelli/gild/releases), unzip, and move `Gild.app` to `/Applications`.
 
-> **First launch (ad-hoc signed build):** macOS may block an unnotarized download on first open. Open **System Settings → Privacy &amp; Security** and click **Open Anyway**, or run:
+> **First launch (not notarized yet):** macOS may block an unnotarized download on first open. Open **System Settings → Privacy &amp; Security** and click **Open Anyway**, or run:
 > ```sh
 > xattr -dr com.apple.quarantine /Applications/Gild.app
 > ```
