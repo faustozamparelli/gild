@@ -9,7 +9,7 @@ import SwiftUI
 /// - `--selftest-transcript=<audio file>`: builds a test clip from the audio
 ///   (as its "microphone" track) in a temporary project, transcribes it, logs
 ///   the transcript, word times, findings and timings to
-///   `~/Library/Application Support/Ciak/selftest-transcript.log`, deletes the
+///   `~/Library/Application Support/Gild/selftest-transcript.log`, deletes the
 ///   project and quits. With `--transcript-debug` it shows the panel for the
 ///   test project instead of quitting. `--selftest-transcript-loop=<seconds>`
 ///   keeps transcribing the clip again for that long (for load measurements);
@@ -109,7 +109,7 @@ enum TranscriptHooks {
         var log: [String] = []
         func note(_ line: String) { log.append(line); print(line) }
         let service = TranscriptionService.shared
-        let store = ProjectStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("CiakTranscriptTest"))
+        let store = ProjectStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("GildTranscriptTest"))
         var project: Project?
 
         do {

@@ -2,8 +2,8 @@
 # Builds build/Gild.app (release, arm64) and signs it.
 #
 # Environment variables (all optional):
-#   VERSION                CFBundleShortVersionString (default: 0.1.0)
-#   BUILD                  CFBundleVersion (default: 1)
+#   VERSION                CFBundleShortVersionString (default: from VERSION)
+#   BUILD                  CFBundleVersion (default: from VERSION)
 #   GILD_SIGNING_IDENTITY  codesign identity. Default: the local self-signed
 #                          "Ciak Local Signing" cert if it is in the keychain
 #                          (keeps macOS screen/camera/mic permissions across
@@ -13,8 +13,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.1.0}"
-BUILD="${BUILD:-1}"
+# Version and build number live in the VERSION file ("0.1.1 2"); the
+# environment can override them.
+read -r file_version file_build < "$(dirname "$0")/../VERSION"
+VERSION="${VERSION:-$file_version}"
+BUILD="${BUILD:-$file_build}"
 LOCAL_IDENTITY="Ciak Local Signing"
 if [ -n "${GILD_SIGNING_IDENTITY:-}" ]; then
     SIGNING_IDENTITY="$GILD_SIGNING_IDENTITY"
@@ -34,7 +37,7 @@ cp Resources/Watermark.png "$app/Contents/Resources/Watermark.png"
 if [ -f THIRD_PARTY_LICENSES.txt ]; then
     cp THIRD_PARTY_LICENSES.txt "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt"
 fi
-cp "$(swift build -c release --arch arm64 --show-bin-path)/Ciak" "$app/Contents/MacOS/Gild"
+cp "$(swift build -c release --arch arm64 --show-bin-path)/Gild" "$app/Contents/MacOS/Gild"
 xcrun strip -x "$app/Contents/MacOS/Gild"
 
 cat > "$app/Contents/Info.plist" <<PLIST

@@ -2,8 +2,9 @@ import AVFoundation
 import Observation
 
 /// Small pictures along each recorded file for the timeline: up to 12 per
-/// file (screen if it has one, else the camera), made once per file at low
-/// priority after the clip is finished, and kept in memory.
+/// video track (screen and camera), made once per file at low priority after
+/// the clip is finished, and kept in memory. The timeline picks the track its
+/// clip's layout mainly shows.
 @MainActor
 @Observable
 final class Thumbnails {
@@ -22,7 +23,7 @@ final class Thumbnails {
 
     private static let maxConcurrent = 2
 
-    /// By file path (file names repeat across projects).
+    /// By `key(path:role:)` (file names repeat across projects).
     private(set) var frames: [String: [Frame]] = [:]
     @ObservationIgnored private var requested: Set<String> = []
     @ObservationIgnored private var queue: [Job] = []
@@ -30,21 +31,29 @@ final class Thumbnails {
     @ObservationIgnored private var activeTokens: [String: UUID] = [:]
     @ObservationIgnored private var generation: UInt64 = 0
 
-    /// Starts making pictures for `clip` if it has none yet.
+    private static func key(path: String, role: TrackRole) -> String { "\(path)#\(role.rawValue)" }
+    private static func path(ofKey key: String) -> String {
+        key.lastIndex(of: "#").map { String(key[..<$0]) } ?? key
+    }
+
+    /// Starts making pictures of each video track of `clip` that has none yet.
     func request(_ clip: Clip, url: URL) {
-        let name = url.path
-        guard clip.status == .complete, frames[name] == nil, !requested.contains(name) else { return }
-        requested.insert(name)
-        let role: TrackRole = clip.hasScreen ? .screen : .camera
-        let trackID = CMPersistentTrackID((clip.tracks.firstIndex(of: role) ?? 0) + 1)
-        queue.append(Job(name: name, url: url, trackID: trackID, duration: clip.duration))
+        guard clip.status == .complete else { return }
+        for role in [TrackRole.screen, .camera] {
+            guard let index = clip.tracks.firstIndex(of: role) else { continue }
+            let name = Self.key(path: url.path, role: role)
+            guard frames[name] == nil, !requested.contains(name) else { continue }
+            requested.insert(name)
+            queue.append(Job(name: name, url: url, trackID: CMPersistentTrackID(index + 1), duration: clip.duration))
+        }
         drainQueue()
     }
 
     /// Prunes a discarded clip from cached frames, pending queue, and active tasks.
     func remove(fileName: String) {
-        let matches: (String) -> Bool = { path in
-            path == fileName || URL(fileURLWithPath: path).lastPathComponent == fileName
+        let matches: (String) -> Bool = { key in
+            let path = Self.path(ofKey: key)
+            return path == fileName || URL(fileURLWithPath: path).lastPathComponent == fileName
         }
         for key in Array(frames.keys) where matches(key) {
             frames.removeValue(forKey: key)
@@ -69,9 +78,9 @@ final class Thumbnails {
         frames = [:]
     }
 
-    /// The picture of the file at `url` closest to file time `time`.
-    func image(for url: URL, at time: Double) -> CGImage? {
-        frames[url.path]?.min { abs($0.time - time) < abs($1.time - time) }?.image
+    /// The picture of `role`'s track in the file at `url` closest to file time `time`.
+    func image(for url: URL, role: TrackRole, at time: Double) -> CGImage? {
+        frames[Self.key(path: url.path, role: role)]?.min { abs($0.time - time) < abs($1.time - time) }?.image
     }
 
     private func drainQueue() {

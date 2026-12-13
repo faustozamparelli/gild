@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "Ciak",
+    name: "Gild",
     platforms: [.macOS(.v15)],
     dependencies: [
         // On-device speech recognition (Parakeet TDT v3 on Core ML) for clip
@@ -12,9 +12,9 @@ let package = Package(
     ],
     targets: [
         .executableTarget(
-            name: "Ciak",
+            name: "Gild",
             dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
-            path: "Sources/Ciak"
+            path: "Sources/Gild"
         ),
     ],
     // Swift 5 language mode: the capture code lives on a serial dispatch queue

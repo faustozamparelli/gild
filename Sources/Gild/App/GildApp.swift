@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @main
-struct CiakApp: App {
+struct GildApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
     @ViewState private var editor: Editor
 

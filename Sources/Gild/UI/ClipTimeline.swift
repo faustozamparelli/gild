@@ -100,6 +100,7 @@ struct ClipTimeline: View {
                             selected: editor.selectedClipIDs.contains(item.id),
                             canEdit: editor.canEdit,
                             mirrorCamera: editor.style.mirrorCamera,
+                            projectLayout: editor.style.layout,
                             theme: theme,
                             thumbnails: editor.thumbnails,
                             url: project.map { editor.state.store.clipURL(item.clip, in: $0) },
@@ -173,6 +174,7 @@ private struct ClipTile: View {
     let selected: Bool
     let canEdit: Bool
     let mirrorCamera: Bool
+    let projectLayout: ClipLayout
     let theme: Theme
     let thumbnails: Thumbnails
     let url: URL?
@@ -183,9 +185,15 @@ private struct ClipTile: View {
     @ViewState private var isDropTargeted = false
 
     private var canReorder: Bool { canEdit && totalCount > 1 }
-    private var shouldMirrorThumbnail: Bool {
-        !item.clip.tracks.contains(.screen) && item.clip.tracks.contains(.camera) && mirrorCamera
+    /// The track the clip's layout mainly shows: the camera for face layouts
+    /// (or a clip without screen), otherwise the screen.
+    private var thumbnailRole: TrackRole {
+        let clip = item.clip
+        let layout = (clip.layoutOverride ?? projectLayout).resolved(hasScreen: clip.hasScreen, hasCamera: clip.hasCamera)
+        let cameraFirst = layout == .face || layout == .faceFramed || layout == .faceWithScreen
+        return clip.hasCamera && (cameraFirst || !clip.hasScreen) ? .camera : .screen
     }
+    private var shouldMirrorThumbnail: Bool { thumbnailRole == .camera && mirrorCamera }
 
     var body: some View {
         let clip = item.clip
@@ -195,7 +203,7 @@ private struct ClipTile: View {
                 ForEach(0..<count, id: \.self) { index in
                     let offset = item.duration * (Double(index) + 0.5) / Double(count)
                     Group {
-                        if let url, let image = thumbnails.image(for: url, at: clip.sourceTime(atEditedOffset: offset)) {
+                        if let url, let image = thumbnails.image(for: url, role: thumbnailRole, at: clip.sourceTime(atEditedOffset: offset)) {
                             Image(decorative: image, scale: 1)
                                 .resizable()
                                 .aspectRatio(contentMode: .fill)

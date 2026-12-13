@@ -1,11 +1,14 @@
 #!/bin/sh
 # Builds and packages a release archive for GitHub Releases and Homebrew Cask.
-# Usage: VERSION=0.1.0 BUILD=1 ./scripts/release.sh
+# Usage: ./scripts/release.sh (bump the VERSION file first)
 set -eu
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.1.0}"
-BUILD="${BUILD:-1}"
+# Version and build number live in the VERSION file ("0.1.1 2"); the
+# environment can override them.
+read -r file_version file_build < "$(dirname "$0")/../VERSION"
+VERSION="${VERSION:-$file_version}"
+BUILD="${BUILD:-$file_build}"
 
 VERSION="$VERSION" BUILD="$BUILD" ./scripts/build.sh
 

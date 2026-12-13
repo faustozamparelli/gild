@@ -35,6 +35,24 @@ let crop = CGRect(x: minX, y: minY, width: side, height: side)
 let croppedArtwork = cleanedFull.cropping(to: crop)!
 print("artwork bounds: \(crop)")
 
+// Border geometry measured from the artwork, for the small sizes below. A
+// rounded corner of radius r is first reached along the diagonal at
+// r * (1 - 1/sqrt 2) from the corner.
+let cw = croppedArtwork.width
+var cropPixels = [UInt8](repeating: 0, count: cw * cw * 4)
+let cropReader = CGContext(data: &cropPixels, width: cw, height: cw, bitsPerComponent: 8, bytesPerRow: cw * 4,
+                           space: rgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+cropReader.draw(croppedArtwork, in: CGRect(x: 0, y: 0, width: cw, height: cw))
+let diagonal = (0..<cw / 2).first { cropPixels[($0 * cw + $0) * 4 + 3] > 128 } ?? cw / 20
+let cornerFraction = CGFloat(diagonal) / (1 - 1 / 2.squareRoot()) / CGFloat(cw)
+// Buffer row 0 is the top of the image. The top edge is a highlight and the
+// bottom edge a shadow, so the ring uses their average: a mid gold.
+let edge = max(2, cw / 200)
+let top = ((edge * cw + cw / 2) * 4), bottom = (((cw - 1 - edge) * cw + cw / 2) * 4)
+func mid(_ c: Int) -> CGFloat { (CGFloat(cropPixels[top + c]) + CGFloat(cropPixels[bottom + c])) / 510 }
+let gold = CGColor(red: mid(0), green: mid(1), blue: mid(2), alpha: 1)
+print("corner radius \(cornerFraction) of the body, border gold \(gold.components ?? [])")
+
 func render(size: Int) -> CGImage {
     let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
                         space: rgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -42,6 +60,17 @@ func render(size: Int) -> CGImage {
     let body = CGFloat(size) * 824 / 1024
     let origin = (CGFloat(size) - body) / 2
     ctx.draw(croppedArtwork, in: CGRect(x: origin, y: origin, width: body, height: body))
+    // Below 128 px the thin shaded ring of the artwork breaks up at the
+    // corners; redraw it as one crisp, continuous gold line.
+    if size < 128 {
+        let line = max(1, (CGFloat(size) / 22).rounded(.down))
+        let rect = CGRect(x: origin, y: origin, width: body, height: body).insetBy(dx: line / 2, dy: line / 2)
+        let radius = body * cornerFraction
+        ctx.setStrokeColor(gold)
+        ctx.setLineWidth(line)
+        ctx.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        ctx.strokePath()
+    }
     return ctx.makeImage()!
 }
 

@@ -759,7 +759,7 @@ final class Compositor: NSObject, AVVideoCompositing {
         guard let source = Self.watermarkSource, source.extent.height > 0 else { return nil }
 
         let k = canvas.height / 1080
-        let targetHeight = max(20, (44 * k).rounded())
+        let targetHeight = max(14, (30 * k).rounded())  // ~2.8% of the frame height
         let scale = targetHeight / source.extent.height
         let scaledRaw = source.applyingFilter("CILanczosScaleTransform", parameters: [
             kCIInputScaleKey: scale,

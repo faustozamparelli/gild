@@ -10,7 +10,7 @@ struct ScreenChoice: Identifiable, Hashable {
 
 /// Visibility options for display captures and the mouse cursor.
 struct ScreenCaptureOptions: Codable, Equatable, Hashable, Sendable {
-    /// Excludes Ciak's own windows from display captures.
+    /// Excludes Gild's own windows from display captures.
     var hideApp: Bool = true
     /// Includes the macOS menu bar in display captures.
     var showMenuBar: Bool = true
@@ -117,7 +117,7 @@ enum CaptureSources {
         try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
     }
 
-    /// Displays first, then normal on-screen app windows (not Ciak's own).
+    /// Displays first, then normal on-screen app windows (not Gild's own).
     static func screenChoices(in content: SCShareableContent) -> [ScreenChoice] {
         let displays = content.displays.enumerated().map { index, display in
             ScreenChoice(id: "display-\(display.displayID)", title: "Display \(index + 1) (\(display.width)x\(display.height))")

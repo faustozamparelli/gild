@@ -13,7 +13,7 @@ struct ClipAudio {
     /// Reads the first track whose QuickTime name matches one of `roles` (in
     /// order of preference). Clip files name each track by its role; a file
     /// without names falls back to its last audio track, which is the
-    /// microphone in Ciak's track order. Samples are placed at their time in
+    /// microphone in Gild's track order. Samples are placed at their time in
     /// the file, so sample 0 is clip time 0 even if the track starts later.
     static func read(url: URL, roles: [TrackRole] = [.microphone, .systemAudio]) async throws -> ClipAudio {
         let asset = AVURLAsset(url: url)

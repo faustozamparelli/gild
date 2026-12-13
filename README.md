@@ -14,7 +14,7 @@
 
 ---
 
-If you like the polished look of **Screen Studio** or came across **OpenScreen** (whose original repository was archived) and want a fast, native macOS alternative — built from scratch with Apple frameworks, no Electron, and no subscriptions (free to use with a small corner watermark; €5 one-time to remove it) — **Gild** (working code name Ciak) is my take on it.
+If you like the polished look of **Screen Studio** or came across **OpenScreen** (whose original repository was archived) and want a fast, native macOS alternative — built from scratch with Apple frameworks, no Electron, and no subscriptions (free to use with a small corner watermark; €5 one-time to remove it) — **Gild** is my take on it.
 
 One borderless window handles recording, cutting, layouts, auto-zoom, on-device transcription, captions, and hardware MP4 export. Zero image processing happens while recording, so your Mac stays cool and frames stay smooth.
 
@@ -52,10 +52,15 @@ Homebrew asks you to trust casks from third-party taps once; `brew upgrade` then
 
 Download `Gild-<version>-macos-arm64.zip` from [GitHub Releases](https://github.com/faustozamparelli/gild/releases), unzip, and move `Gild.app` to `/Applications`.
 
-> **First launch (not notarized yet):** macOS may block an unnotarized download on first open. Open **System Settings → Privacy &amp; Security** and click **Open Anyway**, or run:
-> ```sh
-> xattr -dr com.apple.quarantine /Applications/Gild.app
-> ```
+### First launch
+
+Gild isn't notarized by Apple yet (that needs a paid developer account), so the first time you open it macOS says it *could not verify Gild is free of malware* and offers **Move to Trash** or **Done**:
+
+1. Click **Done** — not Move to Trash.
+2. Open **System Settings → Privacy & Security**, scroll to the bottom and click **Open Anyway** next to "Gild was blocked".
+3. Confirm with **Open Anyway** and your password or Touch ID.
+
+If macOS asks again after an update, repeat the same steps. Prefer the terminal? `xattr -dr com.apple.quarantine /Applications/Gild.app` does the same.
 
 ## What's intentionally left out
 
@@ -128,12 +133,12 @@ Self-tests never record your real screen — they open a small green window with
 
 ### Code layout
 
-- `Sources/Ciak/App` — app entry, recorder state, editor state (selection, edits, undo, shortcuts, export), self-tests
-- `Sources/Ciak/Model` — project, clip, video style, and persistence
-- `Sources/Ciak/Capture` — capture sources, screen visibility & menu-bar crop, recording engine, cursor tracker
-- `Sources/Ciak/Render` — edited composition, Core Image/Metal compositor (shared by preview and export), auto-zoom solver, captions, thumbnails, preview player, exporter
-- `Sources/Ciak/UI` — borderless theme/window chrome, top bar, preview, timeline, inspector
-- `Sources/Ciak/Transcript` — on-device transcription, silence/filler analysis, transcript panel
+- `Sources/Gild/App` — app entry, recorder state, editor state (selection, edits, undo, shortcuts, export), self-tests
+- `Sources/Gild/Model` — project, clip, video style, and persistence
+- `Sources/Gild/Capture` — capture sources, screen visibility & menu-bar crop, recording engine, cursor tracker
+- `Sources/Gild/Render` — edited composition, Core Image/Metal compositor (shared by preview and export), auto-zoom solver, captions, thumbnails, preview player, exporter
+- `Sources/Gild/UI` — borderless theme/window chrome, top bar, preview, timeline, inspector
+- `Sources/Gild/Transcript` — on-device transcription, silence/filler analysis, transcript panel
 
 ## License
 

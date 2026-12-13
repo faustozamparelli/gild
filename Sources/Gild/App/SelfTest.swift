@@ -6,7 +6,7 @@ import ScreenCaptureKit
 /// records into a new project (Face + Screen unless a mode is given) two clips of `seconds / 2` with a pause/resume
 /// between them, then a third clip discarded while recording and a fourth
 /// discarded right after pausing (while its file is still being finished),
-/// stops, writes a report to `~/Library/Application Support/Ciak/selftest.log`
+/// stops, writes a report to `~/Library/Application Support/Gild/selftest.log`
 /// and quits. Clips 1 and 2 should remain.
 @MainActor
 struct SelfTest {
