@@ -31,6 +31,8 @@ struct SelfTest {
             await EditorSelfTest(editor: editor, output: output).runExport()
         } else if arguments.contains("--selftest-ui") {
             await EditorSelfTest(editor: editor, output: output).runUI()
+        } else if arguments.contains("--selftest-visual") {
+            await EditorSelfTest(editor: editor, output: output).runVisual()
         }
     }
 
@@ -188,26 +190,28 @@ struct EditorSelfTest {
         let restored = state.project?.editedClips ?? []
         check(restored.map(\.id) == [first.id, second.id] && restored == [first, second], "undo brings clip 1 back unchanged")
 
-        // Trims at a clip's edge, or with the playhead in another clip, change nothing.
+        // Trims at a clip's edges change nothing; trimming with no clip selected trims the clip under the playhead.
         await waitForPreview()
         try? await Task.sleep(for: .milliseconds(500))
         let before = state.project?.clips
-        editor.selectedClipID = first.id
+        editor.clearSelection()
         editor.player.seek(to: 0)
-        editor.trimAtPlayhead(keepAfter: false)
-        editor.selectedClipID = second.id
-        editor.player.seek(to: first.editedDuration / 2)  // inside clip 1
         editor.trimAtPlayhead(keepAfter: true)
+        editor.trimAtPlayhead(keepAfter: false)
         editor.player.seek(to: editor.player.duration)
         editor.trimAtPlayhead(keepAfter: false)
         check(state.project?.clips == before && !(state.project?.editedClips.contains { $0.editedDuration <= 0 } ?? true),
               "trims at the edges keep every clip")
-        // A real trim with the playhead in another clip trims the selected one.
-        editor.selectedClipID = second.id
+        // Trim start of clip 1 with NO clip selected, then undo back to original.
+        editor.clearSelection()
         editor.player.seek(to: first.editedDuration / 2)
-        editor.trimAtPlayhead(keepAfter: false)
-        check(state.project?.clips == before, "end trim with the playhead before the selected clip does nothing")
-        editor.selectedClipID = nil
+        editor.trimAtPlayhead(keepAfter: true)
+        let afterTrim = state.project?.editedClips.first?.editedDuration ?? 0
+        check(afterTrim > 0.1 && afterTrim < first.editedDuration - 0.1,
+              "unselected trim trims clip under playhead (\(String(format: "%.2f", afterTrim)) s < \(String(format: "%.2f", first.editedDuration)) s)")
+        editor.undo()
+        check(state.project?.clips == before, "undo restores unselected trim")
+        editor.clearSelection()
     }
 
     private func waitForPreview() async {
@@ -325,15 +329,294 @@ struct EditorSelfTest {
         log.note("project after export: \(state.project == nil ? "deleted" : "kept"), thumbnails cached: \(editor.thumbnails.frames.count)")
     }
 
-    private func screenshot(log: Log) async {
+    func runVisual() async {
+        let log = Log()
+        let savedStyle = VideoStyle.lastUsed
+        let savedShowsTranscript = editor.showsTranscript
+        defer {
+            VideoStyle.lastUsed = savedStyle
+            if editor.showsTranscript != savedShowsTranscript { editor.toggleTranscript() }
+            log.write()
+            NSApp.terminate(nil)
+        }
+        try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        func check(_ ok: Bool, _ what: String) { log.note("\(ok ? "OK" : "FAIL"): \(what)") }
+
+        guard await recordTwoClips(seconds: 3, log: log) else { return }
+        await waitForPreview()
+        guard let project = state.project, project.editedClips.count == 2 else {
+            log.note("FAIL: expected 2 clips")
+            return
+        }
+
+        // Write synthetic transcripts so we can visually inspect both transcript follow-playback and burned-in captions.
+        let projectFolder = state.store.folder(for: project.id)
+        let c1 = project.editedClips[0]
+        let c2 = project.editedClips[1]
+        let words1: [TranscriptWord] = [
+            .init(text: "Welcome", start: 0.1, end: 0.55, confidence: 0.98),
+            .init(text: "to", start: 0.56, end: 0.72, confidence: 0.99),
+            .init(text: "Gild,", start: 0.75, end: 1.15, confidence: 0.97),
+            .init(text: "a", start: 1.20, end: 1.32, confidence: 0.99),
+            .init(text: "clean", start: 1.35, end: 1.75, confidence: 0.96),
+            .init(text: "studio", start: 1.80, end: 2.25, confidence: 0.98),
+            .init(text: "recorder.", start: 2.30, end: 2.85, confidence: 0.97),
+        ]
+        let words2: [TranscriptWord] = [
+            .init(text: "Now", start: 0.1, end: 0.45, confidence: 0.98),
+            .init(text: "with", start: 0.48, end: 0.80, confidence: 0.99),
+            .init(text: "sharp", start: 0.85, end: 1.30, confidence: 0.97),
+            .init(text: "layouts", start: 1.35, end: 1.90, confidence: 0.98),
+            .init(text: "and", start: 1.95, end: 2.20, confidence: 0.99),
+            .init(text: "captions.", start: 2.25, end: 2.85, confidence: 0.97),
+        ]
+        let t1 = ClipTranscript(
+            clipFileName: c1.fileName,
+            sourceTrack: .microphone,
+            language: "en",
+            text: words1.map(\.text).joined(separator: " "),
+            duration: c1.duration,
+            words: words1,
+            energyStep: 0.05,
+            energy: [],
+            model: "selftest"
+        )
+        let t2 = ClipTranscript(
+            clipFileName: c2.fileName,
+            sourceTrack: .microphone,
+            language: "en",
+            text: words2.map(\.text).joined(separator: " "),
+            duration: c2.duration,
+            words: words2,
+            energyStep: 0.05,
+            energy: [],
+            model: "selftest"
+        )
+        try? TranscriptFiles.write(t1, to: TranscriptFiles.url(clipFileName: c1.fileName, projectFolder: projectFolder))
+        try? TranscriptFiles.write(t2, to: TranscriptFiles.url(clipFileName: c2.fileName, projectFolder: projectFolder))
+        TranscriptionService.shared.setTranscript(t1, projectID: project.id)
+        TranscriptionService.shared.setTranscript(t2, projectID: project.id)
+
+        // Write synthetic CursorTracks: Clip 1 has a calm click on the counter at t=1.0s followed by
+        // frantic rapid mouse waving from t=2.0..2.7s; Clip 2 has a click at t=1.0s.
+        var cursorSamples1: [CursorSample] = [
+            .init(t: 0.2, x: 0.50, y: 0.50, clicked: false),
+            .init(t: 1.0, x: 0.32, y: 0.48, clicked: true),
+            .init(t: 1.5, x: 0.34, y: 0.49, clicked: false),
+            .init(t: 1.9, x: 0.35, y: 0.48, clicked: false),
+        ]
+        // Rapid frantic waving back and forth across screen to test anti-motion-sickness behavior.
+        for step in 0..<18 {
+            let t = 2.0 + Double(step) * 0.04
+            let x: Float = (step % 2 == 0) ? 0.10 : 0.90
+            cursorSamples1.append(.init(t: t, x: x, y: 0.50, clicked: false))
+        }
+        let cursorTrack1 = CursorTrack(clipFileName: c1.fileName, samples: cursorSamples1)
+        let cursorTrack2 = CursorTrack(clipFileName: c2.fileName, samples: [
+            .init(t: 0.3, x: 0.50, y: 0.50, clicked: false),
+            .init(t: 1.0, x: 0.72, y: 0.35, clicked: true),
+            .init(t: 2.0, x: 0.72, y: 0.35, clicked: false),
+        ])
+        try? CursorFiles.write(cursorTrack1, to: CursorFiles.url(clipFileName: c1.fileName, projectFolder: projectFolder))
+        try? CursorFiles.write(cursorTrack2, to: CursorFiles.url(clipFileName: c2.fileName, projectFolder: projectFolder))
+
+        // Verify AutoZoom solver: Steady stays locked during frantic waving, Follow pulls back on waving,
+        // per-clip override disables zoom on Clip 2, and Face-only clips never zoom.
+        var steadyStyle = VideoStyle()
+        steadyStyle.autoZoomEnabled = true
+        steadyStyle.autoZoomStrength = .medium
+        steadyStyle.autoZoomBehavior = .steady
+        if let steadyTrack = AutoZoomBuilder.buildPartTrack(clip: c1, partStart: 0, partDuration: c1.editedDuration, style: steadyStyle, cursorTrack: cursorTrack1) {
+            let atClick = steadyTrack.state(at: 1.45)
+            let duringWave = steadyTrack.state(at: 2.35)
+            check(atClick.scale > 1.5 && abs(atClick.focusX - 0.32) < 0.08,
+                  "AutoZoom Steady zooms cleanly onto click (scale \(String(format: "%.2f", atClick.scale))x, focusX \(String(format: "%.2f", atClick.focusX)))")
+            check(abs(duringWave.focusX - atClick.focusX) < 0.05,
+                  "AutoZoom Steady stays calm during frantic mouse waving (dx \(String(format: "%.3f", abs(duringWave.focusX - atClick.focusX))))")
+        } else {
+            check(false, "AutoZoom Steady track was nil")
+        }
+        var followStyle = steadyStyle
+        followStyle.autoZoomBehavior = .follow
+        if let followTrack = AutoZoomBuilder.buildPartTrack(clip: c1, partStart: 0, partDuration: c1.editedDuration, style: followStyle, cursorTrack: cursorTrack1) {
+            let calmScale = followTrack.state(at: 1.45).scale
+            let waveScale = followTrack.state(at: 2.40).scale
+            check(waveScale < calmScale - 0.1,
+                  "AutoZoom Follow pulls back zoom during rapid waving (\(String(format: "%.2f", waveScale))x < \(String(format: "%.2f", calmScale))x)")
+        } else {
+            check(false, "AutoZoom Follow track was nil")
+        }
+        var disabledClip = c2
+        disabledClip.autoZoomOverride = false
+        check(AutoZoomBuilder.buildPartTrack(clip: disabledClip, partStart: 0, partDuration: c2.editedDuration, style: steadyStyle, cursorTrack: cursorTrack2) == nil,
+              "per-clip autoZoomOverride = false disables zoom")
+        var faceOnlyClip = c1
+        faceOnlyClip.tracks = [.camera, .microphone]
+        check(AutoZoomBuilder.buildPartTrack(clip: faceOnlyClip, partStart: 0, partDuration: c1.editedDuration, style: steadyStyle, cursorTrack: cursorTrack1) == nil,
+              "face-only clip never auto-zooms")
+
+        // 1. Test multi-select + batch edits + single-step undo + single-key shortcuts.
+        editor.player.seek(to: c1.editedDuration / 2)
+        check(editor.handleKey(code: 1, key: "s", modifiers: []), "shortcut S splits")
+        let three = state.project?.editedClips ?? []
+        check(three.count == 3, "split produced 3 clips (\(three.count))")
+        if three.count == 3 {
+            editor.selectClip(three[0].id)
+            editor.selectClip(three[2].id, shift: true)
+            check(editor.selectedClipIDs.count == 3, "Shift+click range selects all 3 clips")
+            editor.setSpeed(1.5, for: editor.selectedClipIDs)
+            check(state.project?.editedClips.allSatisfy { $0.speed == 1.5 } == true, "batch speed applies to all selected clips")
+            editor.undo()
+            check(state.project?.editedClips.allSatisfy { $0.speed == 1.0 } == true, "single undo reverts batch speed")
+
+            // Test unselected playhead trim via single-key shortcut Q
+            editor.clearSelection()
+            let preLen = state.project!.editedClips[0].editedDuration
+            editor.player.seek(to: preLen * 0.4)
+            check(editor.handleKey(code: 12, key: "q", modifiers: []), "shortcut Q trims start without selection")
+            check(state.project!.editedClips[0].editedDuration < preLen - 0.1, "clip 1 shortened by Q trim")
+            editor.undo()
+
+            // Test single-key toggles T (transcript) and C (captions)
+            let origT = editor.showsTranscript
+            _ = editor.handleKey(code: 17, key: "t", modifiers: [])
+            check(editor.showsTranscript == !origT, "shortcut T toggles transcript")
+            _ = editor.handleKey(code: 17, key: "t", modifiers: [])
+            let origC = editor.style.captionsEnabled
+            _ = editor.handleKey(code: 8, key: "c", modifiers: [])
+            check(editor.style.captionsEnabled == !origC, "shortcut C toggles captions")
+            _ = editor.handleKey(code: 8, key: "c", modifiers: [])
+
+            // Test CaptureOptions filter creation & menu bar crop
+            var opts = ScreenCaptureOptions()
+            opts.showMenuBar = false
+            opts.showDockAndSwitcher = false
+            opts.showNotifications = false
+            check(opts.excludedBundleIdentifiers.contains("com.apple.dock") && opts.excludedBundleIdentifiers.contains("com.apple.notificationcenterui"),
+                  "ScreenCaptureOptions excludes Dock/Cmd+Tab and Notifications when toggled off")
+            if let shareable = try? await CaptureSources.shareableContent(), let firstDisplay = shareable.displays.first {
+                let displayID = "display-\(firstDisplay.displayID)"
+                let cropOff = CaptureSources.menuBarCrop(for: displayID, in: shareable, options: opts)
+                let cropOn = CaptureSources.menuBarCrop(for: displayID, in: shareable, options: ScreenCaptureOptions())
+                check(cropOff >= 20 && cropOn == 0, "menu bar crop active when off (\(Int(cropOff)) pt) and 0 when on")
+            }
+            check(VideoStyle().mirrorCamera == true, "mirrorCamera defaults to true for new users")
+            editor.editStyle { $0.mirrorCamera = false }
+            check(VideoStyle.lastUsed.mirrorCamera == false, "mirrorCamera change persists in VideoStyle.lastUsed")
+            editor.editStyle { $0.mirrorCamera = true }
+        }
+
+        // Undo back to clean 2 clips, turn captions ON, set crisp light backdrop so shadow & captions pop.
+        editor.undo()
+        editor.editStyle {
+            $0.layout = .screenWithFace
+            $0.background = "sand"
+            $0.shadow = true
+            $0.captionsEnabled = true
+        }
+        editor.refreshPreview()
+        await waitForPreview()
+        try? await Task.sleep(for: .milliseconds(800))
+
+        // Ensure window titlebar buttons are hidden.
+        if let win = NSApp.windows.first(where: { $0.isVisible && $0.title == "Gild" }) {
+            let hidden = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].allSatisfy {
+                win.standardWindowButton($0)?.isHidden == true
+            }
+            check(hidden, "traffic light buttons are hidden")
+        }
+
+        // Screenshot 1: Dark Mode (pure black), Captions ON, Transcript visible & following Clip 1 (while Clip 2 selected!).
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        if !editor.showsTranscript { editor.toggleTranscript() }
+        editor.selectedClipID = state.project?.editedClips.last?.id
+        editor.player.seek(to: 1.55)
+        try? await Task.sleep(for: .milliseconds(900))
+        await screenshot(named: "01-dark-editor-captions.png", log: log)
+
+        // Screenshot 2: Dark Mode, Multi-select (both clips selected via Shift), Transcript HIDDEN!
+        if let clips = state.project?.editedClips, clips.count >= 2 {
+            editor.selectClip(clips[0].id)
+            editor.selectClip(clips[1].id, shift: true)
+        }
+        if editor.showsTranscript { editor.toggleTranscript() }
+        editor.editStyle { $0.layout = .screenWithCard }
+        editor.player.seek(to: 1.55)
+        try? await Task.sleep(for: .milliseconds(900))
+        await screenshot(named: "02-dark-multiselect-notranscript.png", log: log)
+
+        // Screenshot 3: Light Mode (pure white), Transcript OPEN & following Clip 2!
+        NSApp.appearance = NSAppearance(named: .aqua)
+        if !editor.showsTranscript { editor.toggleTranscript() }
+        editor.clearSelection()
+        editor.editStyle {
+            $0.layout = .sideBySideReversed
+            $0.background = "sage"
+        }
+        let clip2Mid = (state.project?.editedClips.first?.editedDuration ?? 3.0) + 1.1
+        editor.player.seek(to: clip2Mid)
+        try? await Task.sleep(for: .milliseconds(900))
+        await screenshot(named: "03-light-editor.png", log: log)
+        NSApp.appearance = nil
+
+        // Render full-HD 1920x1080 sample frames for all new layouts + directional shadow + captions!
+        if let proj = state.project {
+            let folder = state.store.clipsFolder(for: proj.id)
+            if let video = try? await EditedVideo.build(clips: proj.editedClips, folder: folder) {
+                let cues = CaptionBuilder.build(project: proj, transcripts: [c1.fileName: t1, c2.fileName: t2])
+                let layoutsToRender: [ClipLayout] = [.screenWithFace, .screenWithCard, .sideBySideReversed, .splitFiftyFifty, .faceFramed, .faceWithScreen]
+                for layout in layoutsToRender {
+                    var style = proj.style
+                    style.layout = layout
+                    style.background = "sand"
+                    style.shadow = true
+                    style.captionsEnabled = true
+                    let gen = AVAssetImageGenerator(asset: video.composition)
+                    gen.videoComposition = video.videoComposition(style: style, captions: cues, renderSize: EditedVideo.canvas)
+                    gen.requestedTimeToleranceBefore = .zero
+                    gen.requestedTimeToleranceAfter = .zero
+                    if let img = try? await gen.image(at: CMTime(seconds: 1.55, preferredTimescale: 600)).image {
+                        let png = output.appendingPathComponent("layout-\(layout.rawValue).png")
+                        Usage.writePNG(img, to: png)
+                        log.note("rendered \(layout.rawValue) -> \(png.path)")
+                    } else {
+                        log.note("FAIL: could not render \(layout.rawValue)")
+                    }
+                }
+                // Render before/after Auto-Zoom frames at t=1.45s (click peak on Clip 1)
+                for enabled in [false, true] {
+                    var zStyle = proj.style
+                    zStyle.layout = .screenWithFace
+                    zStyle.background = "sand"
+                    zStyle.shadow = true
+                    zStyle.captionsEnabled = true
+                    zStyle.autoZoomEnabled = enabled
+                    zStyle.autoZoomStrength = .medium
+                    zStyle.autoZoomBehavior = .steady
+                    let gen = AVAssetImageGenerator(asset: video.composition)
+                    gen.videoComposition = video.videoComposition(style: zStyle, captions: cues, renderSize: EditedVideo.canvas)
+                    gen.requestedTimeToleranceBefore = .zero
+                    gen.requestedTimeToleranceAfter = .zero
+                    if let img = try? await gen.image(at: CMTime(seconds: 1.45, preferredTimescale: 600)).image {
+                        let png = output.appendingPathComponent(enabled ? "autozoom-on.png" : "autozoom-off.png")
+                        Usage.writePNG(img, to: png)
+                        log.note("rendered autozoom \(enabled ? "on" : "off") -> \(png.path)")
+                    }
+                }
+            }
+            try? state.deleteProject()
+        }
+    }
+
+    private func screenshot(named fileName: String = "editor.png", log: Log) async {
         guard let window = NSApp.windows.first(where: { $0.isVisible && $0.title == "Gild" }) else {
-            log.note("screenshot: no window")
+            log.note("screenshot \(fileName): no window")
             return
         }
         do {
             let content = try await SCShareableContent.current
             guard let scWindow = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {
-                log.note("screenshot: window not found")
+                log.note("screenshot \(fileName): window not found")
                 return
             }
             let config = SCStreamConfiguration()
@@ -342,10 +625,11 @@ struct EditorSelfTest {
             config.showsCursor = false
             let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: scWindow),
                                                                    configuration: config)
-            Usage.writePNG(image, to: output.appendingPathComponent("editor.png"))
-            log.note("screenshot: \(output.appendingPathComponent("editor.png").path)")
+            let url = output.appendingPathComponent(fileName)
+            Usage.writePNG(image, to: url)
+            log.note("screenshot: \(url.path)")
         } catch {
-            log.note("screenshot failed: \(error.localizedDescription)")
+            log.note("screenshot \(fileName) failed: \(error.localizedDescription)")
         }
     }
 }

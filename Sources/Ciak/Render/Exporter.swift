@@ -3,13 +3,34 @@ import AVFoundation
 /// Writes the edited video to an MP4 for YouTube: 1920x1080 at 30 fps,
 /// H.264 (or HEVC), AAC audio, index at the front of the file (faststart).
 enum Exporter {
-    static func export(_ video: EditedVideo, style: VideoStyle, to url: URL, hevc: Bool = false,
+    static func export(_ video: EditedVideo, project: Project, store: ProjectStore, to url: URL, hevc: Bool = false,
+                       progress: @escaping @MainActor (Double) -> Void) async throws {
+        let cues: [CaptionCue]
+        if project.style.captionsEnabled {
+            let transcripts = CaptionBuilder.loadTranscripts(for: project, store: store)
+            cues = CaptionBuilder.build(project: project, transcripts: transcripts)
+        } else {
+            cues = []
+        }
+        try await export(video, style: project.style, captions: cues, to: url, hevc: hevc, progress: progress)
+    }
+
+    static func export(_ video: EditedVideo, style: VideoStyle, captions: [CaptionCue]? = nil, to url: URL, hevc: Bool = false,
                        progress: @escaping @MainActor (Double) -> Void) async throws {
         let preset = hevc ? AVAssetExportPresetHEVC1920x1080 : AVAssetExportPreset1920x1080
         guard let session = AVAssetExportSession(asset: video.composition, presetName: preset) else {
             throw CaptureError.writer("cannot export with preset \(preset)")
         }
-        session.videoComposition = video.videoComposition(style: style)
+        let cues: [CaptionCue]
+        if let captions {
+            cues = captions
+        } else if style.captionsEnabled {
+            let transcripts = CaptionBuilder.loadTranscripts(for: video.clips, projectFolder: video.folder.deletingLastPathComponent())
+            cues = CaptionBuilder.build(clips: video.clips, transcripts: transcripts)
+        } else {
+            cues = []
+        }
+        session.videoComposition = video.videoComposition(style: style, captions: cues)
         session.audioMix = video.audioMix(style: style)
         session.audioTimePitchAlgorithm = .spectral
         session.shouldOptimizeForNetworkUse = true

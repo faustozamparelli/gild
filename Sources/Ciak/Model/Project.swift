@@ -39,27 +39,45 @@ enum TrackRole: String, Codable, CaseIterable {
 
 /// How the editor shows a clip. `nil` on a clip means "the project's default".
 enum ClipLayout: String, Codable, CaseIterable, Identifiable {
-    case face            // camera full frame
-    case screen          // screen full frame
-    case screenWithFace  // screen with the camera in a corner
-    case sideBySide      // screen and camera next to each other
+    case face               // camera full frame
+    case faceFramed         // camera inset on the backdrop
+    case screen             // screen full frame
+    case screenWithFace     // screen with circular camera in a corner
+    case screenWithCard     // screen with 16:9 camera card in a corner
+    case sideBySide         // screen on the left, camera on the right
+    case sideBySideReversed // camera on the left, screen on the right
+    case splitFiftyFifty    // equal 50/50 split side by side
+    case faceWithScreen     // full-frame camera with floating screen PiP
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .face: "Face"
+        case .faceFramed: "Face framed"
         case .screen: "Screen"
         case .screenWithFace: "Screen + face"
+        case .screenWithCard: "Screen + card"
         case .sideBySide: "Side by side"
+        case .sideBySideReversed: "Face + screen"
+        case .splitFiftyFifty: "Split 50/50"
+        case .faceWithScreen: "Face + screen PiP"
         }
+    }
+
+    var usesScreen: Bool { self != .face && self != .faceFramed }
+    var usesCamera: Bool { self != .screen }
+    var cameraOnTop: Bool { self != .faceWithScreen }
+    var hasFloatingOverlay: Bool {
+        self == .screenWithFace || self == .screenWithCard || self == .faceWithScreen
     }
 
     /// The layout actually shown for a clip with these sources: a layout that
     /// needs a source the clip did not record falls back to what it has.
     func resolved(hasScreen: Bool, hasCamera: Bool) -> ClipLayout {
-        if !hasScreen { return .face }
-        if !hasCamera { return .screen }
+        if !hasScreen && !hasCamera { return .face }
+        if !hasScreen { return usesScreen ? .face : self }
+        if !hasCamera { return usesCamera ? .screen : self }
         return self
     }
 }
@@ -110,6 +128,8 @@ struct Clip: Codable, Identifiable, Hashable {
     /// Not used by the editor yet (whole-clip `speed` instead); kept for the file format.
     var speedRegions: [SpeedRegion] = []
     var layoutOverride: ClipLayout?
+    /// `nil` uses the project default; `true` forces on, `false` forces off.
+    var autoZoomOverride: Bool?
     /// Soft delete from the editor; the file stays until the project is deleted.
     var isDeleted = false
     /// Removed stretches (from the transcript or the editor), unsorted, may overlap.
@@ -215,6 +235,7 @@ extension Clip {
         trimOut = try c.decodeIfPresent(Double.self, forKey: .trimOut)
         speedRegions = try c.decodeIfPresent([SpeedRegion].self, forKey: .speedRegions) ?? []
         layoutOverride = try c.decodeIfPresent(ClipLayout.self, forKey: .layoutOverride)
+        autoZoomOverride = try c.decodeIfPresent(Bool.self, forKey: .autoZoomOverride)
         isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
         cuts = try c.decodeIfPresent([ClipRange].self, forKey: .cuts) ?? []
         speed = try c.decodeIfPresent(Double.self, forKey: .speed) ?? 1

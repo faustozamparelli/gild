@@ -9,12 +9,16 @@ struct FrameGeometry: Hashable {
     var cameraRect: CGRect?
     var screenRadius: CGFloat = 0
     var cameraRadius: CGFloat = 0
-    /// False for the Face layout, where the camera covers the whole canvas.
+    /// False for full-frame camera layouts, where the camera covers the whole canvas.
     var showsBackground = true
     var shadow = false
+    var hasFloatingOverlay: Bool
+    var cameraOnTop: Bool
 
     init(layout: ClipLayout, canvas: CGSize, style: VideoStyle, screenSize: CGSize?) {
         self.canvas = canvas
+        self.hasFloatingOverlay = layout.hasFloatingOverlay
+        self.cameraOnTop = layout.cameraOnTop
         let k = canvas.height / 1080
         let bounds = CGRect(origin: .zero, size: canvas)
         let inner = bounds.insetBy(dx: style.padding * k, dy: style.padding * k)
@@ -27,32 +31,87 @@ struct FrameGeometry: Hashable {
             cameraRect = bounds
             showsBackground = false
             shadow = false
+        case .faceFramed:
+            cameraRect = CGRect(x: inner.minX.rounded(), y: inner.minY.rounded(),
+                                width: inner.width.rounded(), height: inner.height.rounded())
+            cameraRadius = radius
         case .screen:
             screenRect = Self.fit(screen, in: inner)
             screenRadius = radius
         case .screenWithFace:
-            let fitted = Self.fit(screen, in: inner)
-            screenRect = fitted
+            screenRect = Self.fit(screen, in: inner)
             screenRadius = radius
             let d = (style.bubbleSize * canvas.height).rounded()
-            let margin = 36 * k
-            let x = style.bubbleCorner == .topLeft || style.bubbleCorner == .bottomLeft ? margin : canvas.width - margin - d
-            let y = style.bubbleCorner == .bottomLeft || style.bubbleCorner == .bottomRight ? margin : canvas.height - margin - d
-            cameraRect = CGRect(x: x, y: y, width: d, height: d)
+            cameraRect = Self.cornerRect(size: CGSize(width: d, height: d), corner: style.bubbleCorner, canvas: canvas, margin: 36 * k)
             cameraRadius = d / 2
-        case .sideBySide:
+        case .screenWithCard:
+            screenRect = Self.fit(screen, in: inner)
+            screenRadius = radius
+            let h = (style.bubbleSize * canvas.height).rounded()
+            let w = (h * 16 / 9).rounded()
+            cameraRect = Self.cornerRect(size: CGSize(width: w, height: h), corner: style.bubbleCorner, canvas: canvas, margin: 36 * k)
+            cameraRadius = 16 * k
+        case .sideBySide, .sideBySideReversed:
+            let (leftScreen, leftCamera) = Self.sideBySideRects(
+                screen: screen, inner: inner, cameraRatio: 0.3, gap: 24 * k,
+                cameraFirst: layout == .sideBySideReversed
+            )
+            screenRect = leftScreen
+            cameraRect = leftCamera
+            screenRadius = radius
+            cameraRadius = radius
+        case .splitFiftyFifty:
             let gap = 24 * k
-            let cameraWidth = (inner.width * 0.3).rounded()
-            let area = CGSize(width: inner.width - cameraWidth - gap, height: inner.height)
-            let fitted = Self.fit(screen, in: CGRect(origin: .zero, size: area))
-            let total = fitted.width + gap + cameraWidth
+            let halfWidth = ((inner.width - gap) / 2).rounded()
+            let fitted = Self.fit(screen, in: CGRect(origin: .zero, size: CGSize(width: halfWidth, height: inner.height)))
+            let total = fitted.width + gap + halfWidth
             let x0 = (inner.midX - total / 2).rounded()
             let y0 = (inner.midY - fitted.height / 2).rounded()
             screenRect = CGRect(x: x0, y: y0, width: fitted.width, height: fitted.height)
-            cameraRect = CGRect(x: x0 + fitted.width + gap, y: y0, width: cameraWidth, height: fitted.height)
+            cameraRect = CGRect(x: x0 + fitted.width + gap, y: y0, width: halfWidth, height: fitted.height)
             screenRadius = radius
             cameraRadius = radius
+        case .faceWithScreen:
+            cameraRect = bounds
+            showsBackground = false
+            let targetHeight = (max(0.24, style.bubbleSize) * canvas.height).rounded()
+            let aspect = screen.width / max(screen.height, 1)
+            let maxWidth = (0.45 * canvas.width).rounded()
+            var w = (targetHeight * aspect).rounded()
+            var h = targetHeight
+            if w > maxWidth {
+                w = maxWidth
+                h = (w / max(aspect, 0.1)).rounded()
+            }
+            screenRect = Self.cornerRect(size: CGSize(width: w, height: h), corner: style.bubbleCorner, canvas: canvas, margin: 36 * k)
+            screenRadius = 16 * k
         }
+    }
+
+    private static func sideBySideRects(screen: CGSize, inner: CGRect, cameraRatio: CGFloat,
+                                        gap: CGFloat, cameraFirst: Bool) -> (screen: CGRect, camera: CGRect) {
+        let cameraWidth = (inner.width * cameraRatio).rounded()
+        let area = CGSize(width: inner.width - cameraWidth - gap, height: inner.height)
+        let fitted = fit(screen, in: CGRect(origin: .zero, size: area))
+        let total = fitted.width + gap + cameraWidth
+        let x0 = (inner.midX - total / 2).rounded()
+        let y0 = (inner.midY - fitted.height / 2).rounded()
+        if cameraFirst {
+            let camera = CGRect(x: x0, y: y0, width: cameraWidth, height: fitted.height)
+            let screenRect = CGRect(x: x0 + cameraWidth + gap, y: y0, width: fitted.width, height: fitted.height)
+            return (screenRect, camera)
+        } else {
+            let screenRect = CGRect(x: x0, y: y0, width: fitted.width, height: fitted.height)
+            let camera = CGRect(x: x0 + fitted.width + gap, y: y0, width: cameraWidth, height: fitted.height)
+            return (screenRect, camera)
+        }
+    }
+
+    private static func cornerRect(size: CGSize, corner: BubbleCorner, canvas: CGSize, margin: CGFloat) -> CGRect {
+        let m = margin.rounded()
+        let x = (corner == .topLeft || corner == .bottomLeft) ? m : canvas.width - m - size.width
+        let y = (corner == .bottomLeft || corner == .bottomRight) ? m : canvas.height - m - size.height
+        return CGRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height)
     }
 
     /// `size` scaled to fit inside `rect`, centered, on whole pixels.

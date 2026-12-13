@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @main
@@ -14,6 +15,7 @@ struct CiakApp: App {
                     await SelfTest.runFromArguments(editor: editor)
                 }
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 820)
         .windowResizability(.contentMinSize)
         // Always open the window at launch; never restore it closed.
@@ -23,5 +25,14 @@ struct CiakApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        if args.contains("--appearance=light") {
+            NSApp.appearance = NSAppearance(named: .aqua)
+        } else if args.contains("--appearance=dark") {
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

@@ -13,9 +13,24 @@ final class Editor {
     let player = PreviewPlayer()
     let thumbnails = Thumbnails()
 
-    var selectedClipID: UUID?
+    var selectedClipIDs: Set<UUID> = []
+    var selectionAnchorID: UUID?
+    var selectedClipID: UUID? {
+        get {
+            if let anchor = selectionAnchorID, selectedClipIDs.contains(anchor) { return anchor }
+            return selectedClips.first?.id
+        }
+        set {
+            selectedClipIDs = newValue.map { [$0] } ?? []
+            selectionAnchorID = newValue
+        }
+    }
     /// Shows the live camera instead of the edited video while not recording.
     var showsCamera = false
+    /// Whether the transcript panel is visible in the editor.
+    var showsTranscript: Bool = UserDefaults.standard.object(forKey: "ciak.showsTranscript") as? Bool ?? true
+    /// Observed mirror of `VideoStyle.lastUsed` so style toggles update live before a project exists.
+    private var defaultStyle: VideoStyle = VideoStyle.lastUsed
     var exportsHEVC = false
     /// 0...1 while exporting, else nil.
     private(set) var exportProgress: Double?
@@ -37,11 +52,65 @@ final class Editor {
     }
 
     var project: Project? { state.project }
+    var selectedClips: [Clip] {
+        (state.project?.editedClips ?? []).filter { selectedClipIDs.contains($0.id) }
+    }
     var selectedClip: Clip? { project?.clips.first { $0.id == selectedClipID } }
     var isRecording: Bool { state.phase == .recording }
     /// Edits are allowed whenever no clip is being recorded or exported.
     var canEdit: Bool { state.phase != .recording && state.phase != .starting && exportProgress == nil }
     var showsProject: Bool { !isRecording && !showsCamera && !(project?.editedClips.isEmpty ?? true) }
+    var canTrimAtPlayhead: Bool { canEdit && showsProject && clipAtPlayhead() != nil }
+
+    func toggleTranscript() {
+        showsTranscript.toggle()
+        UserDefaults.standard.set(showsTranscript, forKey: "ciak.showsTranscript")
+    }
+
+    func selectClip(_ id: UUID, shift: Bool = false, command: Bool = false) {
+        let clips = state.project?.editedClips ?? []
+        guard let clickedIndex = clips.firstIndex(where: { $0.id == id }) else { return }
+        if shift {
+            let anchorIndex = selectionAnchorID.flatMap { aid in clips.firstIndex { $0.id == aid } }
+                ?? selectedClips.first.flatMap { first in clips.firstIndex { $0.id == first.id } }
+            if let anchorIndex {
+                let range = min(anchorIndex, clickedIndex)...max(anchorIndex, clickedIndex)
+                selectedClipIDs = Set(clips[range].map(\.id))
+                if selectionAnchorID == nil || !clips.contains(where: { $0.id == selectionAnchorID }) {
+                    selectionAnchorID = clips[anchorIndex].id
+                }
+            } else {
+                selectedClipIDs = [id]
+                selectionAnchorID = id
+            }
+        } else if command {
+            if selectedClipIDs.contains(id) {
+                selectedClipIDs.remove(id)
+            } else {
+                selectedClipIDs.insert(id)
+                selectionAnchorID = id
+            }
+        } else {
+            selectedClipIDs = [id]
+            selectionAnchorID = id
+        }
+    }
+
+    func clearSelection() {
+        selectedClipIDs.removeAll()
+        selectionAnchorID = nil
+    }
+
+    func selectAllClips() {
+        let clips = state.project?.editedClips ?? []
+        selectedClipIDs = Set(clips.map(\.id))
+        if let anchor = selectionAnchorID, !selectedClipIDs.contains(anchor) {
+            selectionAnchorID = nil
+        }
+        if selectionAnchorID == nil {
+            selectionAnchorID = clips.first?.id
+        }
+    }
 
     // MARK: Changes from recording and edits
 
@@ -51,11 +120,16 @@ final class Editor {
     /// pauses or stops.
     func projectChanged() {
         guard let project = state.project else {
+            clearSelection()
             player.clear()
             thumbnails.removeAll()
             return
         }
-        if selectedClipID != nil, selectedClip == nil { selectedClipID = nil }
+        let validIDs = Set(project.editedClips.map(\.id))
+        selectedClipIDs = selectedClipIDs.intersection(validIDs)
+        if let anchor = selectionAnchorID, !validIDs.contains(anchor) {
+            selectionAnchorID = selectedClips.first?.id
+        }
         if state.phase == .recording {
             player.pause()  // its sound would leak into the microphone
             return
@@ -66,7 +140,31 @@ final class Editor {
 
     func refreshPreview() {
         guard let project = state.project, state.phase != .recording else { return }
-        player.show(clips: project.editedClips, style: project.style, folder: state.store.clipsFolder(for: project.id))
+        let cues: [CaptionCue]
+        if project.style.captionsEnabled {
+            var transcripts: [String: ClipTranscript] = [:]
+            for clip in project.editedClips where transcripts[clip.fileName] == nil {
+                if let inMemory = TranscriptionService.shared.transcript(of: clip, in: project.id) {
+                    transcripts[clip.fileName] = inMemory
+                }
+            }
+            let missing = project.editedClips.filter { transcripts[$0.fileName] == nil }
+            if !missing.isEmpty {
+                let disk = CaptionBuilder.loadTranscripts(for: missing, projectFolder: state.store.folder(for: project.id))
+                for (fileName, transcript) in disk where transcripts[fileName] == nil {
+                    transcripts[fileName] = transcript
+                }
+            }
+            cues = CaptionBuilder.build(project: project, transcripts: transcripts)
+        } else {
+            cues = []
+        }
+        player.show(project: project, store: state.store, captions: cues)
+    }
+
+    func refreshCaptionsIfNeeded() {
+        guard state.project?.style.captionsEnabled == true else { return }
+        refreshPreview()
     }
 
     /// Applies an edit to the clip list, with undo.
@@ -84,19 +182,22 @@ final class Editor {
     /// Changes the project's style (not undoable; it is a setting, not an edit).
     func editStyle(_ change: (inout VideoStyle) -> Void) {
         guard let project = state.project else {
-            var style = VideoStyle.lastUsed
+            var style = defaultStyle
             change(&style)
+            guard style != defaultStyle else { return }
+            defaultStyle = style
             VideoStyle.lastUsed = style
             return
         }
         var style = project.style
         change(&style)
         guard style != project.style else { return }
+        defaultStyle = style
         VideoStyle.lastUsed = style
         state.updateProject { $0.style = style }
     }
 
-    var style: VideoStyle { state.project?.style ?? VideoStyle.lastUsed }
+    var style: VideoStyle { state.project?.style ?? defaultStyle }
 
     func undo() {
         guard canEdit, let last = undoStack.popLast(), let project = state.project else { return }
@@ -148,9 +249,10 @@ final class Editor {
     }
 
     func deleteSelected() {
-        guard let id = selectedClipID else { return }
-        edit { $0.removeAll { $0.id == id } }
-        selectedClipID = nil
+        guard !selectedClipIDs.isEmpty else { return }
+        let ids = selectedClipIDs
+        edit { $0.removeAll { ids.contains($0.id) } }
+        clearSelection()
     }
 
     /// Splits the clip under the playhead into two entries of the same file.
@@ -171,33 +273,66 @@ final class Editor {
         selectedClipID = second.id
     }
 
-    /// Removes the part of the selected clip before (or after) the playhead;
-    /// a playhead outside the clip counts as its nearest end. Does nothing if
-    /// less than a frame would remain (the clip would vanish) or go.
+    /// Removes the part of the clip under the playhead before (or after) the
+    /// playhead. Does nothing if the playhead is at an edge or less than a
+    /// frame would remain or be removed.
     func trimAtPlayhead(keepAfter: Bool) {
-        guard let clip = selectedClip, let start = startTime(of: clip.id) else { return }
-        let at = clip.sourceTime(atEditedOffset: min(max(player.time - start, 0), clip.editedDuration))
+        guard canEdit, let (clip, offset) = clipAtPlayhead(), let start = startTime(of: clip.id) else { return }
+        guard offset > 0, offset < clip.editedDuration else { return }
+        let at = clip.sourceTime(atEditedOffset: offset)
         var trimmed = clip
         if keepAfter { trimmed.trimIn = at } else { trimmed.trimOut = at }
         let kept = keepAfter ? clip.playEnd - at : at - clip.trimIn
         let removed = keepAfter ? at - clip.trimIn : clip.playEnd - at
-        guard removed >= Clip.minimumPiece, kept > Clip.minimumPiece, trimmed.editedDuration > 0 else { return }
+        guard removed >= Clip.minimumPiece, kept >= Clip.minimumPiece, trimmed.editedDuration >= Clip.minimumPiece else { return }
         edit { clips in
             if let index = clips.firstIndex(where: { $0.id == clip.id }) { clips[index] = trimmed }
         }
-        if keepAfter { player.seek(to: start) }
+        let newDuration = project?.editedDuration ?? 0
+        if keepAfter {
+            player.seek(to: min(start, newDuration))
+        } else {
+            player.seek(to: min(max(player.time, 0), newDuration))
+        }
+    }
+
+    func setSpeed(_ speed: Double, for ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        edit { clips in
+            for index in clips.indices where ids.contains(clips[index].id) {
+                clips[index].speed = speed
+            }
+        }
     }
 
     func setSpeed(_ speed: Double, for id: UUID) {
+        setSpeed(speed, for: Set([id]))
+    }
+
+    func setLayout(_ layout: ClipLayout?, for ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
         edit { clips in
-            if let index = clips.firstIndex(where: { $0.id == id }) { clips[index].speed = speed }
+            for index in clips.indices where ids.contains(clips[index].id) {
+                clips[index].layoutOverride = layout
+            }
         }
     }
 
     func setLayout(_ layout: ClipLayout?, for id: UUID) {
+        setLayout(layout, for: Set([id]))
+    }
+
+    func setAutoZoom(_ override: Bool?, for ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
         edit { clips in
-            if let index = clips.firstIndex(where: { $0.id == id }) { clips[index].layoutOverride = layout }
+            for index in clips.indices where ids.contains(clips[index].id) {
+                clips[index].autoZoomOverride = override
+            }
         }
+    }
+
+    func setAutoZoom(_ override: Bool?, for id: UUID) {
+        setAutoZoom(override, for: Set([id]))
     }
 
     /// Removes stretches of a clip, in seconds of the clip's file (the
@@ -225,10 +360,30 @@ final class Editor {
         }
     }
 
-    private func handleKey(code: UInt16, key: String, modifiers: NSEvent.ModifierFlags) -> Bool {
-        if modifiers == .command, key == "z" {
-            undo()
-            return true
+    func handleKey(code: UInt16, key: String, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let modifiers = modifiers.intersection([.command, .option, .control, .shift])
+        let key = key.lowercased()
+        if modifiers == .command {
+            if key == "z" {
+                undo()
+                return true
+            }
+            if key == "a", canEdit, !(state.project?.editedClips.isEmpty ?? true) {
+                selectAllClips()
+                return true
+            }
+            return false
+        }
+        if modifiers == .shift, canEdit, showsProject {
+            if code == 123 {
+                player.seek(to: max(0, player.time - 1.0))
+                return true
+            }
+            if code == 124 {
+                player.seek(to: min(player.duration, player.time + 1.0))
+                return true
+            }
+            return false
         }
         guard modifiers.isEmpty, canEdit else { return false }
         switch code {
@@ -238,12 +393,53 @@ final class Editor {
         case 51, 117:  // delete, forward delete
             deleteSelected()
             return true
+        case 53:  // escape
+            clearSelection()
+            return true
+        case 123:  // left arrow
+            if showsProject {
+                player.pause()
+                player.seek(to: max(0, player.time - 1.0 / 30.0))
+            }
+            return true
+        case 124:  // right arrow
+            if showsProject {
+                player.pause()
+                player.seek(to: min(player.duration, player.time + 1.0 / 30.0))
+            }
+            return true
         default:
-            if key == "s" {
+            switch key {
+            case "s":
                 splitAtPlayhead()
                 return true
+            case "q", "[":
+                trimAtPlayhead(keepAfter: true)
+                return true
+            case "w", "]":
+                trimAtPlayhead(keepAfter: false)
+                return true
+            case "j":
+                if showsProject { player.seek(to: max(0, player.time - 2.0)) }
+                return true
+            case "k":
+                if showsProject { player.pause() }
+                return true
+            case "l":
+                if showsProject { player.seek(to: min(player.duration, player.time + 2.0)) }
+                return true
+            case "t":
+                toggleTranscript()
+                return true
+            case "c":
+                editStyle { $0.captionsEnabled.toggle() }
+                return true
+            case "v":
+                if state.mode.capturesCamera { showsCamera.toggle() }
+                return true
+            default:
+                return false
             }
-            return false
         }
     }
 
@@ -296,7 +492,7 @@ final class Editor {
                 projectChanged()
                 undoStack = []
                 canUndo = false
-                selectedClipID = nil
+                clearSelection()
                 showsCamera = false
             } catch {
                 state.message = "Exported, but the recording files could not be deleted: \(error.localizedDescription)"

@@ -1,4 +1,45 @@
+import CoreGraphics
 import Foundation
+
+/// How much auto-zoom scales into the cursor region.
+enum AutoZoomStrength: String, Codable, CaseIterable, Identifiable, Sendable {
+    case subtle
+    case medium
+    case strong
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .subtle: "Subtle"
+        case .medium: "Medium"
+        case .strong: "Strong"
+        }
+    }
+
+    var maxScale: CGFloat {
+        switch self {
+        case .subtle: 1.35
+        case .medium: 1.65
+        case .strong: 2.0
+        }
+    }
+}
+
+/// How auto-zoom moves the frame while zoomed in.
+enum AutoZoomBehavior: String, Codable, CaseIterable, Identifiable, Sendable {
+    case steady
+    case follow
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .steady: "Steady"
+        case .follow: "Follow"
+        }
+    }
+}
 
 /// Corner of the canvas holding the camera bubble.
 enum BubbleCorner: String, Codable, CaseIterable, Identifiable {
@@ -45,6 +86,11 @@ struct VideoStyle: Codable, Hashable {
     var bubbleCorner: BubbleCorner = .bottomRight
     /// Bubble diameter as a fraction of the canvas height.
     var bubbleSize: Double = 0.28
+    var mirrorCamera: Bool = true
+    var captionsEnabled: Bool = false
+    var autoZoomEnabled: Bool = true
+    var autoZoomStrength: AutoZoomStrength = .medium
+    var autoZoomBehavior: AutoZoomBehavior = .steady
     var microphoneVolume: Double = 1
     var systemVolume: Double = 1
 
@@ -61,6 +107,11 @@ struct VideoStyle: Codable, Hashable {
         shadow = try c.decodeIfPresent(Bool.self, forKey: .shadow) ?? d.shadow
         bubbleCorner = try c.decodeIfPresent(BubbleCorner.self, forKey: .bubbleCorner) ?? d.bubbleCorner
         bubbleSize = try c.decodeIfPresent(Double.self, forKey: .bubbleSize) ?? d.bubbleSize
+        mirrorCamera = try c.decodeIfPresent(Bool.self, forKey: .mirrorCamera) ?? d.mirrorCamera
+        captionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .captionsEnabled) ?? d.captionsEnabled
+        autoZoomEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoZoomEnabled) ?? d.autoZoomEnabled
+        autoZoomStrength = try c.decodeIfPresent(AutoZoomStrength.self, forKey: .autoZoomStrength) ?? d.autoZoomStrength
+        autoZoomBehavior = try c.decodeIfPresent(AutoZoomBehavior.self, forKey: .autoZoomBehavior) ?? d.autoZoomBehavior
         microphoneVolume = try c.decodeIfPresent(Double.self, forKey: .microphoneVolume) ?? d.microphoneVolume
         systemVolume = try c.decodeIfPresent(Double.self, forKey: .systemVolume) ?? d.systemVolume
     }

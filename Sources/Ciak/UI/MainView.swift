@@ -4,28 +4,36 @@ import SwiftUI
 /// the timeline at the bottom and the inspector on the right.
 struct MainView: View {
     let editor: Editor
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let theme = Theme(colorScheme: colorScheme)
         VStack(spacing: 0) {
-            TopBar(editor: editor, state: editor.state)
-            Divider()
+            TopBar(editor: editor, state: editor.state, theme: theme)
+            Rectangle().fill(theme.divider).frame(height: 1)
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    PreviewArea(editor: editor)
+                    PreviewArea(editor: editor, theme: theme)
                         .padding([.horizontal, .top], 16)
-                    TransportBar(editor: editor)
+                    TransportBar(editor: editor, theme: theme)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                     ClipTimeline(editor: editor)
                         .padding([.horizontal, .bottom], 16)
                 }
-                Divider()
+                Rectangle().fill(theme.divider).frame(width: 1)
                 Inspector(editor: editor)
                     .frame(width: 300)
             }
         }
         .frame(minWidth: 1100, minHeight: 720)
+        .background(theme.canvas)
+        .background(WindowChromeConfigurator(colorScheme: colorScheme))
+        .ignoresSafeArea(.container, edges: .top)
         .onAppear { editor.installKeyboardShortcuts() }
+        .onChange(of: TranscriptionService.shared.transcripts.count) { _, _ in
+            editor.refreshCaptionsIfNeeded()
+        }
     }
 }
 
@@ -34,21 +42,26 @@ struct MainView: View {
 private struct TopBar: View {
     let editor: Editor
     @Bindable var state: AppState
+    let theme: Theme
+
+    @ViewState private var showsCaptureOptions = false
+    @ViewState private var showsShortcuts = false
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             sources
             Spacer(minLength: 8)
             MicMeter(state: state)
             ElapsedTime(state: state)
                 .frame(minWidth: 44, alignment: .trailing)
             recordButtons
-            Divider().frame(height: 22)
+            Rectangle().fill(theme.divider).frame(width: 1, height: 20)
             exportButton
+            shortcutsButton
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .controlSize(.large)
+        .background(WindowDragArea())
     }
 
     private var sources: some View {
@@ -60,38 +73,64 @@ private struct TopBar: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
-            Picker(selection: $state.selectedScreenID) {
-                ForEach(state.screenChoices) { Text($0.title).tag(Optional($0.id)) }
-            } label: {
-                Image(systemName: "display")
+            .disabled(locked)
+
+            if state.mode.capturesScreen {
+                Picker(selection: $state.selectedScreenID) {
+                    ForEach(state.screenChoices) { Text($0.title).tag(Optional($0.id)) }
+                } label: {
+                    Image(systemName: "display")
+                }
+                .frame(maxWidth: 175)
+                .disabled(locked)
+                .help("Screen or window to record")
+
+                let customized = state.isCapturingDisplay && state.captureOptions.hasCustomVisibility
+                Button {
+                    showsCaptureOptions.toggle()
+                } label: {
+                    Image(systemName: customized ? "eye.slash" : "eye")
+                        .foregroundStyle(customized ? Color.accentColor : Color.primary)
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.bordered)
+                .tint(customized ? .accentColor : nil)
+                .disabled(!state.isCapturingDisplay)
+                .help(state.isCapturingDisplay ? "Display capture visibility (menu bar, Dock, ⌘Tab, notifications)" : "Capture visibility applies to display recordings")
+                .popover(isPresented: $showsCaptureOptions, arrowEdge: .bottom) {
+                    CaptureOptionsPopover(state: state)
+                }
             }
-            .frame(maxWidth: 210)
-            .disabled(!state.mode.capturesScreen)
-            .help("Screen or window to record")
-            Picker(selection: $state.selectedCameraID) {
-                ForEach(state.cameras, id: \.uniqueID) { Text($0.localizedName).tag(Optional($0.uniqueID)) }
-            } label: {
-                Image(systemName: "video")
+
+            if state.mode.capturesCamera {
+                Picker(selection: $state.selectedCameraID) {
+                    ForEach(state.cameras, id: \.uniqueID) { Text($0.localizedName).tag(Optional($0.uniqueID)) }
+                } label: {
+                    Image(systemName: "video")
+                }
+                .frame(maxWidth: 190)
+                .disabled(locked)
+                .help("Camera")
             }
-            .frame(maxWidth: 190)
-            .disabled(!state.mode.capturesCamera)
-            .help("Camera")
+
             Button {
                 Task { await state.refreshSources() }
             } label: {
                 Image(systemName: "arrow.clockwise")
+                    .frame(width: 22, height: 22)
             }
             .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .disabled(locked)
             .help("Refresh screens, windows and cameras")
         }
-        .disabled(locked)
         .onChange(of: state.mode) { Task { await state.applySources() } }
         .onChange(of: state.selectedScreenID) { Task { await state.applySources() } }
         .onChange(of: state.selectedCameraID) { Task { await state.applySources() } }
     }
 
     @ViewBuilder private var recordButtons: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             switch state.phase {
             case .starting, .idle:
                 Button { state.record() } label: { Label("Record", systemImage: "record.circle") }
@@ -99,16 +138,18 @@ private struct TopBar: View {
                     .disabled(!state.canRecord || editor.exportProgress != nil)
                     .keyboardShortcut("r", modifiers: [.command, .shift])
             case .recording:
-                Button { state.pause() } label: { Label("Pause", systemImage: "pause.fill") }
-                    .buttonStyle(.borderedProminent).tint(.orange)
-                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                Button { state.stop() } label: {
+                    Label("Stop", systemImage: "stop.fill")
+                        .foregroundStyle(.black)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.yellow)
+                .keyboardShortcut("r", modifiers: [.command, .shift])
             case .paused:
-                Button { state.resume() } label: { Label("Resume", systemImage: "record.circle") }
+                Button { state.resume() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
+                    .disabled(editor.exportProgress != nil)
                     .keyboardShortcut("r", modifiers: [.command, .shift])
-            }
-            if state.canStop {
-                Button { state.stop() } label: { Label("Stop", systemImage: "stop.fill") }
             }
             Button { state.discardLast() } label: { Label("Discard last", systemImage: "arrow.uturn.backward") }
                 .disabled(!state.canDiscard || editor.exportProgress != nil)
@@ -120,8 +161,8 @@ private struct TopBar: View {
         Button { editor.export() } label: {
             if let progress = editor.exportProgress {
                 HStack(spacing: 6) {
-                    ProgressView(value: progress).frame(width: 60)
-                    Text("\(Int(progress * 100)) %").monospacedDigit()
+                    ProgressView(value: progress).frame(width: 56)
+                    Text("\(Int(progress * 100))%").monospacedDigit()
                 }
             } else {
                 Label("Export", systemImage: "square.and.arrow.up")
@@ -130,6 +171,104 @@ private struct TopBar: View {
         .buttonStyle(.borderedProminent)
         .disabled(!editor.canExport)
         .help("Save the finished video as MP4; the recorded clips are then deleted")
+    }
+
+    private var shortcutsButton: some View {
+        Button {
+            showsShortcuts.toggle()
+        } label: {
+            Image(systemName: "questionmark.circle")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+        }
+        .buttonStyle(.borderless)
+        .help("Keyboard shortcuts")
+        .popover(isPresented: $showsShortcuts, arrowEdge: .bottom) {
+            ShortcutsPopover()
+        }
+    }
+}
+
+private struct CaptureOptionsPopover: View {
+    let state: AppState
+
+    var body: some View {
+        let recording = state.phase == .recording
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Display Capture")
+                .font(.headline)
+            VStack(alignment: .leading, spacing: 8) {
+                optionToggle("Hide Gild", keyPath: \.hideApp)
+                optionToggle("Menu bar (crop when off)", keyPath: \.showMenuBar)
+                optionToggle("Dock & ⌘Tab switcher", keyPath: \.showDockAndSwitcher)
+                optionToggle("Notifications", keyPath: \.showNotifications)
+                optionToggle("Control Center & Spotlight", keyPath: \.showControlCenterAndSpotlight)
+                optionToggle("Mouse cursor", keyPath: \.showCursor)
+            }
+            .disabled(recording)
+            if recording {
+                Text("Stop recording to change capture visibility.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(width: 250)
+    }
+
+    private func optionToggle(_ title: String, keyPath: WritableKeyPath<ScreenCaptureOptions, Bool>) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { state.captureOptions[keyPath: keyPath] },
+            set: { value in state.updateCaptureOptions { $0[keyPath: keyPath] = value } }
+        ))
+        .toggleStyle(.switch)
+        .controlSize(.small)
+    }
+}
+
+private struct ShortcutsPopover: View {
+    private let rows: [(key: String, label: String)] = [
+        ("Space", "Play / Pause"),
+        ("S", "Split"),
+        ("Q / [", "Trim Start"),
+        ("W / ]", "Trim End"),
+        ("← / →", "Step frame"),
+        ("J / K / L", "Jump ±2s / Pause"),
+        ("T", "Transcript"),
+        ("C", "Captions"),
+        ("V", "Video / Camera"),
+        ("Shift + Click", "Select range"),
+        ("⌘ + Click", "Toggle clip"),
+        ("⌘A", "Select all"),
+        ("Delete", "Delete clips"),
+        ("⌘Z", "Undo"),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Keyboard Shortcuts")
+                .font(.headline)
+            VStack(spacing: 5) {
+                ForEach(rows, id: \.key) { row in
+                    HStack(spacing: 12) {
+                        Text(row.label)
+                            .font(.callout)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(row.key)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 240)
     }
 }
 
@@ -141,7 +280,7 @@ private struct ElapsedTime: View {
         if state.phase == .recording {
             SwiftUI.TimelineView(.periodic(from: .now, by: 0.5)) { context in
                 HStack(spacing: 6) {
-                    Circle().fill(.red).frame(width: 8, height: 8)
+                    Circle().fill(.red).frame(width: 7, height: 7)
                     label(state.recordedSeconds(at: context.date))
                 }
             }
@@ -151,7 +290,8 @@ private struct ElapsedTime: View {
     }
 
     private func label(_ seconds: Double) -> some View {
-        Text(formatTime(seconds)).monospacedDigit()
+        Text(formatTime(seconds))
+            .font(.system(.callout, design: .default).monospacedDigit())
     }
 }
 
@@ -161,8 +301,9 @@ private struct MicMeter: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: state.isMicSilent ? "mic.slash" : "mic")
+                .font(.system(size: 12))
                 .foregroundStyle(state.isMicSilent ? .orange : .secondary)
-            LevelMeter(state: state).frame(width: 64, height: 6)
+            LevelMeter(state: state).frame(width: 56, height: 6)
             if state.isMicSilent {
                 Text("Mic silent").font(.caption).foregroundStyle(.orange)
             }
@@ -175,18 +316,24 @@ private struct MicMeter: View {
 
 private struct PreviewArea: View {
     let editor: Editor
+    let theme: Theme
 
     var body: some View {
         let state = editor.state
         ZStack {
             Color.black
-            if editor.showsProject {
-                PlayerView(player: editor.player.player)
-            } else if state.mode.capturesCamera {
-                CameraPreview(session: state.engine.cameraSession)
-            } else {
-                Label("Screen only", systemImage: "display").foregroundStyle(.secondary)
+            if state.mode.capturesCamera {
+                CameraPreview(session: state.engine.cameraSession, mirrored: editor.style.mirrorCamera)
             }
+            if !editor.showsProject && !state.mode.capturesCamera {
+                Label("Screen recording ready", systemImage: "display")
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+            PlayerView(player: editor.player.player, isVisible: editor.showsProject)
+                .allowsHitTesting(editor.showsProject)
+                .transaction { $0.animation = nil }
+
             if state.phase == .recording {
                 Label("REC", systemImage: "circle.fill")
                     .font(.caption.bold())
@@ -198,26 +345,37 @@ private struct PreviewArea: View {
             }
         }
         .aspectRatio(16 / 9, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(theme.previewBorder, lineWidth: 1)
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
+// MARK: Transport bar
+
 /// Play button, playhead time, the camera/video switch and the edit buttons.
 private struct TransportBar: View {
     let editor: Editor
+    let theme: Theme
 
     var body: some View {
         let player = editor.player
         let hasClips = !(editor.project?.editedClips.isEmpty ?? true)
-        HStack(spacing: 10) {
+        let captionsOn = editor.style.captionsEnabled
+        HStack(spacing: 8) {
             Button { player.togglePlay() } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").frame(width: 18)
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .frame(width: 18, height: 18)
             }
             .disabled(!editor.showsProject)
             .help("Play or pause (Space)")
+
             TimeLabel(player: player, duration: player.duration)
                 .fixedSize()
+
             if hasClips, editor.state.phase != .recording {
                 Picker("Preview", selection: Binding(get: { editor.showsCamera }, set: { editor.showsCamera = $0 })) {
                     Text("Video").tag(false)
@@ -226,22 +384,116 @@ private struct TransportBar: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
-                .help("Preview the edited video or the live camera")
+                .help("Preview the edited video or the live camera (V)")
             }
+
             if let message = editor.state.message ?? player.error {
-                Text(message).font(.callout).foregroundStyle(.orange).lineLimit(2)
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            Spacer()
-            Button { editor.splitAtPlayhead() } label: { Label("Split", systemImage: "scissors") }
-                .help("Split the clip at the playhead (S)")
-                .disabled(!editor.canEdit || !hasClips)
-            Button { editor.deleteSelected() } label: { Label("Delete", systemImage: "trash") }
-                .help("Delete the selected clip (Delete)")
-                .disabled(!editor.canEdit || editor.selectedClipID == nil)
-            Button { editor.undo() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
-                .help("Undo the last edit (⌘Z)")
-                .disabled(!editor.canEdit || !editor.canUndo)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 4) {
+                transportIconButton(
+                    title: "Trim Start",
+                    systemImage: "arrow.right.to.line",
+                    help: "Trim start to playhead (Q)",
+                    disabled: !editor.canTrimAtPlayhead
+                ) { editor.trimAtPlayhead(keepAfter: true) }
+
+                transportIconButton(
+                    title: "Trim End",
+                    systemImage: "arrow.left.to.line",
+                    help: "Trim end to playhead (W)",
+                    disabled: !editor.canTrimAtPlayhead
+                ) { editor.trimAtPlayhead(keepAfter: false) }
+
+                transportIconButton(
+                    title: "Split",
+                    systemImage: "scissors",
+                    help: "Split the clip at the playhead (S)",
+                    disabled: !editor.canEdit || !editor.showsProject
+                ) { editor.splitAtPlayhead() }
+
+                transportIconButton(
+                    title: "Delete",
+                    systemImage: "trash",
+                    help: "Delete selected clips (Delete)",
+                    disabled: !editor.canEdit || editor.selectedClipIDs.isEmpty
+                ) { editor.deleteSelected() }
+
+                transportIconButton(
+                    title: "Undo",
+                    systemImage: "arrow.uturn.backward",
+                    help: "Undo the last edit (⌘Z)",
+                    disabled: !editor.canEdit || !editor.canUndo
+                ) { editor.undo() }
+
+                Rectangle()
+                    .fill(theme.divider)
+                    .frame(width: 1, height: 16)
+                    .padding(.horizontal, 4)
+
+                transportToggleButton(
+                    title: "Captions",
+                    systemImage: captionsOn ? "captions.bubble.fill" : "captions.bubble",
+                    help: "Toggle captions (C)",
+                    isActive: captionsOn,
+                    disabled: !editor.canEdit
+                ) { editor.editStyle { $0.captionsEnabled.toggle() } }
+
+                transportToggleButton(
+                    title: "Transcript",
+                    systemImage: "text.quote",
+                    help: "Toggle transcript panel (T)",
+                    isActive: editor.showsTranscript,
+                    disabled: false
+                ) { editor.toggleTranscript() }
+            }
         }
+    }
+
+    private func transportIconButton(
+        title: String,
+        systemImage: String,
+        help: String,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .labelStyle(.iconOnly)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 26, height: 24)
+        }
+        .buttonStyle(.bordered)
+        .disabled(disabled)
+        .help(help)
+    }
+
+    private func transportToggleButton(
+        title: String,
+        systemImage: String,
+        help: String,
+        isActive: Bool,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .labelStyle(.iconOnly)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                .frame(width: 26, height: 24)
+        }
+        .buttonStyle(.bordered)
+        .tint(isActive ? .accentColor : nil)
+        .disabled(disabled)
+        .help(help)
     }
 }
 

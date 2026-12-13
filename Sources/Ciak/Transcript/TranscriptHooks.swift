@@ -42,7 +42,7 @@ enum TranscriptHooks {
     private static var window: NSWindow?
 
     static func showWindow(project: Project, store: ProjectStore) {
-        let panel = TranscriptPanel(project: project, selectedClipID: nil, store: store,
+        let panel = TranscriptPanel(project: project, activeClipID: nil, store: store,
                                     onCut: { id, ranges in
                                         let text = ranges.map { String(format: "%.2f–%.2f", $0.lowerBound, $0.upperBound) }
                                         print("cut \(id): \(text.joined(separator: ", "))")

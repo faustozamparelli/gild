@@ -1,23 +1,32 @@
 import SwiftUI
 
-/// The transcript of the selected clip (or of every clip, in order) with
-/// silences and filler words marked for cutting. Cut ranges passed to
-/// `onCut` are in the clip file's own seconds (before trims and speed
-/// changes); the editor converts them.
+/// The transcript of the clip currently under the playhead (falling back to
+/// the first edited clip) with silences and filler words marked for cutting.
+/// Cut ranges passed to `onCut` are in the clip file's own seconds (before
+/// trims and speed changes); the editor converts them.
 struct TranscriptPanel: View {
     let project: Project
-    let selectedClipID: UUID?
+    let activeClipID: UUID?
+    var activeWordIndex: Int? = nil
     var store = ProjectStore()
     let onCut: (UUID, [ClosedRange<Double>]) -> Void
     var onSeek: ((UUID, Double) -> Void)?
+    var onClose: (() -> Void)?
 
-    init(project: Project, selectedClipID: UUID?, store: ProjectStore = ProjectStore(),
-         onCut: @escaping (UUID, [ClosedRange<Double>]) -> Void, onSeek: ((UUID, Double) -> Void)? = nil) {
+    init(project: Project,
+         activeClipID: UUID? = nil,
+         activeWordIndex: Int? = nil,
+         store: ProjectStore = ProjectStore(),
+         onCut: @escaping (UUID, [ClosedRange<Double>]) -> Void,
+         onSeek: ((UUID, Double) -> Void)? = nil,
+         onClose: (() -> Void)? = nil) {
         self.project = project
-        self.selectedClipID = selectedClipID
+        self.activeClipID = activeClipID
+        self.activeWordIndex = activeWordIndex
         self.store = store
         self.onCut = onCut
         self.onSeek = onSeek
+        self.onClose = onClose
     }
 
     private var service: TranscriptionService { .shared }
@@ -25,10 +34,27 @@ struct TranscriptPanel: View {
     /// Findings the user unticked ("<clip id>/<finding id>"); everything else is selected.
     @ViewState private var unticked: Set<String> = []
 
+    private var shownClipID: UUID? {
+        let edited = project.editedClips
+        if let activeClipID, edited.contains(where: { $0.id == activeClipID }) {
+            return activeClipID
+        }
+        return edited.first?.id
+    }
+
     private var clips: [Clip] {
-        let clips = project.editedClips
-        if let selectedClipID, let clip = clips.first(where: { $0.id == selectedClipID }) { return [clip] }
-        return clips
+        let edited = project.editedClips
+        if let shownClipID, let clip = edited.first(where: { $0.id == shownClipID }) { return [clip] }
+        return edited
+    }
+
+    private var activeWordScrollID: String? {
+        guard let clipID = shownClipID, let activeWordIndex else { return nil }
+        return Self.wordScrollID(clipID: clipID, wordIndex: activeWordIndex)
+    }
+
+    private static func wordScrollID(clipID: UUID, wordIndex: Int) -> String {
+        "\(clipID.uuidString)/w\(wordIndex)"
     }
 
     private func transcript(_ clip: Clip) -> ClipTranscript? { service.transcript(of: clip, in: project.id) }
@@ -59,14 +85,23 @@ struct TranscriptPanel: View {
                 modelBanner
                 Divider()
             }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(clips) { clip in clipSection(clip) }
-                    if clips.isEmpty {
-                        Text("No recorded clips yet.").foregroundStyle(.secondary)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        ForEach(clips) { clip in clipSection(clip) }
+                        if clips.isEmpty {
+                            Text("No recorded clips yet.").foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(12)
+                }
+                .scrollIndicators(.never)
+                .onChange(of: activeWordScrollID) { _, newID in
+                    guard let newID else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(newID, anchor: .center)
                     }
                 }
-                .padding(12)
             }
         }
         .frame(minWidth: 280)
@@ -82,28 +117,50 @@ struct TranscriptPanel: View {
     // MARK: Header
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let selectedCount = count(kinds: [.silence, .filler], onlySelected: true)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Transcript").font(.headline)
+                Text("TRANSCRIPT")
+                    .font(.system(size: 11, weight: .semibold))
+                    .tracking(0.6)
+                    .foregroundStyle(.secondary)
                 Spacer()
+                if let onClose {
+                    Button {
+                        onClose()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Hide transcript (T)")
+                }
+            }
+            HStack(spacing: 6) {
                 Button("Cut all silences") { cut(kinds: [.silence], onlySelected: false) }
                     .disabled(count(kinds: [.silence], onlySelected: false) == 0)
-                Button("Cut selected (\(count(kinds: [.silence, .filler], onlySelected: true)))") {
+                Spacer(minLength: 4)
+                Button("Cut selected (\(selectedCount))") {
                     cut(kinds: [.silence, .filler], onlySelected: true)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(count(kinds: [.silence, .filler], onlySelected: true) == 0)
+                .disabled(selectedCount == 0)
             }
             HStack(spacing: 8) {
                 Text("Pauses over")
-                Slider(value: $settings.minSilence, in: 0.3...3).frame(maxWidth: 160)
-                Text(String(format: "%.1f s", settings.minSilence)).monospacedDigit().frame(width: 40, alignment: .leading)
+                Slider(value: $settings.minSilence, in: 0.3...3)
+                Text(String(format: "%.1f s", settings.minSilence))
+                    .monospacedDigit()
+                    .frame(width: 36, alignment: .trailing)
             }
-            .font(.callout)
+            .font(.caption)
             .foregroundStyle(.secondary)
         }
         .controlSize(.small)
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     private var modelBanner: some View {
@@ -130,10 +187,17 @@ struct TranscriptPanel: View {
 
     // MARK: Clip
 
+    private func clipTitle(_ clip: Clip) -> String {
+        if let number = project.editedClips.firstIndex(where: { $0.id == clip.id }) {
+            return "Clip \(number + 1)"
+        }
+        return (clip.fileName as NSString).deletingPathExtension
+    }
+
     private func clipSection(_ clip: Clip) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text((clip.fileName as NSString).deletingPathExtension).font(.subheadline.weight(.semibold))
+                Text(clipTitle(clip)).font(.subheadline.weight(.semibold))
                 Text(Self.time(clip.trimIn) + "–" + Self.time(clip.playEnd)).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
                 statusLabel(clip)
@@ -143,7 +207,7 @@ struct TranscriptPanel: View {
                 if items.isEmpty {
                     Text("No speech.").foregroundStyle(.secondary)
                 } else {
-                    FlowLayout(spacing: 4, lineSpacing: 6) {
+                    FlowLayout(spacing: 2, lineSpacing: 6) {
                         ForEach(items, id: \.id) { item in itemView(item, clip: clip) }
                     }
                 }
@@ -217,19 +281,30 @@ struct TranscriptPanel: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.tertiary)
                 .padding(.trailing, 2)
-        case .word(_, let word):
+        case .word(let index, let word):
+            let isActive = (clip.id == shownClipID && activeWordIndex == index)
             Text(word.text)
-                .foregroundStyle(word.confidence < 0.5 ? .secondary : .primary)
+                .fontWeight(isActive ? .semibold : .regular)
+                .foregroundStyle(isActive ? Color.accentColor : (word.confidence < 0.5 ? .secondary : .primary))
+                .padding(.horizontal, 3)
+                .padding(.vertical, 1)
+                .background(RoundedRectangle(cornerRadius: 4).fill(isActive ? Color.accentColor.opacity(0.18) : Color.clear))
+                .id(Self.wordScrollID(clipID: clip.id, wordIndex: index))
                 .onTapGesture { onSeek?(clip.id, word.start) }
                 .help(String(format: "%.2f–%.2f s", word.start, word.end))
         case .finding(let finding, let word):
             let selected = !unticked.contains(key(clip, finding))
+            let isActive = (finding.kind == .filler && clip.id == shownClipID && activeWordIndex == finding.wordIndex)
             Button {
                 if selected { unticked.insert(key(clip, finding)) } else { unticked.remove(key(clip, finding)) }
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: selected ? "checkmark.square.fill" : "square")
-                    if let word { Text(word.text) } else { Text("⏸ " + String(format: "%.1f s", finding.length)) }
+                    if let word {
+                        Text(word.text).fontWeight(isActive ? .semibold : .regular)
+                    } else {
+                        Text("⏸ " + String(format: "%.1f s", finding.length))
+                    }
                 }
                 .font(finding.kind == .silence ? .caption : .body)
                 .padding(.horizontal, 5)
@@ -238,6 +313,9 @@ struct TranscriptPanel: View {
                 .foregroundStyle(selected ? tint(finding.kind) : .secondary)
             }
             .buttonStyle(.plain)
+            .id(finding.kind == .filler
+                ? Self.wordScrollID(clipID: clip.id, wordIndex: finding.wordIndex)
+                : "\(clip.id.uuidString)/\(finding.id)")
             .help(String(format: "%@ %.2f–%.2f s, cuts %.2f–%.2f s", finding.kind == .silence ? "Pause" : "Filler",
                          finding.start, finding.end, finding.cut.lowerBound, finding.cut.upperBound))
         }

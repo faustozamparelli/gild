@@ -26,6 +26,7 @@ final class PreviewPlayer {
     @ObservationIgnored private var builtClips: [Clip]?
     @ObservationIgnored private var builtStyle: VideoStyle?
     @ObservationIgnored private var builtFolder: URL?
+    @ObservationIgnored private var builtCaptions: [CaptionCue] = []
     @ObservationIgnored private var buildTask: Task<Void, Never>?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var timeObserver: Any?
@@ -54,14 +55,36 @@ final class PreviewPlayer {
 
     func removeTimeListener(_ id: UUID) { timeListeners[id] = nil }
 
-    /// Shows the edited video of `clips` with `style`.
-    func show(clips: [Clip], style: VideoStyle, folder: URL) {
-        if clips == builtClips, folder == builtFolder {
-            guard style != builtStyle else { return }
-            // While a rebuild runs, it picks up this style when it finishes.
+    /// Shows the edited video of `project` with optional prebuilt `captions`.
+    func show(project: Project, store: ProjectStore, captions: [CaptionCue] = []) {
+        show(clips: project.editedClips,
+             style: project.style,
+             folder: store.clipsFolder(for: project.id),
+             captions: captions)
+    }
+
+    /// Shows the edited video of `clips` with `style` and optional `captions`.
+    func show(clips: [Clip], style: VideoStyle, folder: URL, captions: [CaptionCue] = []) {
+        let resolvedCaptions: [CaptionCue]
+        if !style.captionsEnabled {
+            resolvedCaptions = []
+        } else if !captions.isEmpty {
+            resolvedCaptions = captions
+        } else {
+            let transcripts = CaptionBuilder.loadTranscripts(for: clips, projectFolder: folder.deletingLastPathComponent())
+            resolvedCaptions = CaptionBuilder.build(clips: clips, transcripts: transcripts)
+        }
+
+        if let builtClips, Self.hasSameTimeline(clips, builtClips), folder == builtFolder {
+            guard clips != builtClips || style != builtStyle || resolvedCaptions != builtCaptions else { return }
+            // While a rebuild runs, it picks up these clips, style, and captions when it finishes.
+            self.builtClips = clips
             builtStyle = style
-            guard let video, let item = player.currentItem else { return }
-            item.videoComposition = video.videoComposition(style: style, renderSize: Self.renderSize)
+            builtCaptions = resolvedCaptions
+            guard buildTask == nil, var video, let item = player.currentItem else { return }
+            video.updateClipOverrides(clips)
+            self.video = video
+            item.videoComposition = video.videoComposition(style: style, captions: resolvedCaptions, renderSize: Self.renderSize)
             item.audioMix = video.audioMix(style: style)
             if !isPlaying { seek(to: time) }  // redraw the paused frame
             return
@@ -69,6 +92,7 @@ final class PreviewPlayer {
         builtClips = clips
         builtStyle = style
         builtFolder = folder
+        builtCaptions = resolvedCaptions
         buildTask?.cancel()
         guard !clips.isEmpty else {
             clear()
@@ -76,20 +100,25 @@ final class PreviewPlayer {
         }
         buildTask = Task {
             do {
-                let video = try await EditedVideo.build(clips: clips, folder: folder)
+                var video = try await EditedVideo.build(clips: clips, folder: folder)
                 guard !Task.isCancelled else { return }
+                if let latestClips = builtClips { video.updateClipOverrides(latestClips) }
                 let style = builtStyle ?? style  // the latest, if it changed meanwhile
+                let currentCaptions = builtCaptions
                 let item = AVPlayerItem(asset: video.composition)
-                item.videoComposition = video.videoComposition(style: style, renderSize: Self.renderSize)
+                item.videoComposition = video.videoComposition(style: style, captions: currentCaptions, renderSize: Self.renderSize)
                 item.audioMix = video.audioMix(style: style)
                 item.audioTimePitchAlgorithm = .spectral
                 let keep = time
                 self.video = video
+                self.buildTask = nil
                 player.replaceCurrentItem(with: item)
                 duration = video.duration
                 error = nil
                 seek(to: min(keep, duration))
             } catch {
+                guard !Task.isCancelled else { return }
+                self.buildTask = nil
                 self.error = "Cannot play the project: \(error.localizedDescription)"
             }
         }
@@ -97,9 +126,13 @@ final class PreviewPlayer {
 
     func clear() {
         buildTask?.cancel()
+        buildTask = nil
         player.replaceCurrentItem(with: nil)
         video = nil
         builtClips = nil
+        builtStyle = nil
+        builtFolder = nil
+        builtCaptions = []
         time = 0
         duration = 0
     }
@@ -125,5 +158,18 @@ final class PreviewPlayer {
         let target = max(0, min(seconds, duration))
         time = target
         player.seek(to: EditedVideo.time(target), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private static func hasSameTimeline(_ a: [Clip], _ b: [Clip]) -> Bool {
+        guard a.count == b.count else { return false }
+        return zip(a, b).allSatisfy { lhs, rhs in
+            lhs.fileName == rhs.fileName &&
+            lhs.tracks == rhs.tracks &&
+            lhs.duration == rhs.duration &&
+            lhs.trimIn == rhs.trimIn &&
+            lhs.trimOut == rhs.trimOut &&
+            lhs.cuts == rhs.cuts &&
+            lhs.speed == rhs.speed
+        }
     }
 }

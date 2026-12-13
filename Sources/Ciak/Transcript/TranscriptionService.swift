@@ -70,6 +70,13 @@ final class TranscriptionService {
         transcripts[FileKey(projectID: projectID, fileName: clip.fileName)]
     }
 
+    /// Replaces the in-memory transcript for a clip file (used by visual self-tests).
+    func setTranscript(_ transcript: ClipTranscript, projectID: UUID) {
+        let key = FileKey(projectID: projectID, fileName: transcript.clipFileName)
+        transcripts[key] = transcript
+        statuses[key] = .done
+    }
+
     /// Loads the transcripts already on disk for the project's finished files
     /// and queues the files that have none. Cheap to call often: files it
     /// already knows are skipped.

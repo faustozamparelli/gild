@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import ScreenCaptureKit
 
@@ -5,6 +6,69 @@ import ScreenCaptureKit
 struct ScreenChoice: Identifiable, Hashable {
     let id: String
     let title: String
+}
+
+/// Visibility options for display captures and the mouse cursor.
+struct ScreenCaptureOptions: Codable, Equatable, Hashable, Sendable {
+    /// Excludes Ciak's own windows from display captures.
+    var hideApp: Bool = true
+    /// Includes the macOS menu bar in display captures.
+    var showMenuBar: Bool = true
+    /// Includes the Dock and ⌘Tab App Switcher (`com.apple.dock`) in display captures.
+    var showDockAndSwitcher: Bool = true
+    /// Includes macOS notifications (`com.apple.notificationcenterui`) in display captures.
+    var showNotifications: Bool = true
+    /// Includes Control Center and Spotlight (`com.apple.controlcenter`, `com.apple.Spotlight`) in display captures.
+    var showControlCenterAndSpotlight: Bool = true
+    /// Shows the mouse cursor in screen captures.
+    var showCursor: Bool = true
+
+    private static let defaultsKey = "ciak.screenCaptureOptions"
+
+    /// Bundle identifiers to exclude from display captures based on the active toggles.
+    var excludedBundleIdentifiers: Set<String> {
+        var ids = Set<String>()
+        if hideApp, let bundleID = Bundle.main.bundleIdentifier {
+            ids.insert(bundleID)
+        }
+        if !showDockAndSwitcher {
+            ids.insert("com.apple.dock")
+        }
+        if !showNotifications {
+            ids.insert("com.apple.notificationcenterui")
+        }
+        if !showControlCenterAndSpotlight {
+            ids.insert("com.apple.controlcenter")
+            ids.insert("com.apple.Spotlight")
+        }
+        return ids
+    }
+
+    /// True when any display system element (menu bar, Dock, notifications, etc.) is hidden.
+    var hasCustomVisibility: Bool {
+        !showMenuBar || !showDockAndSwitcher || !showNotifications || !showControlCenterAndSpotlight || !showCursor || !hideApp
+    }
+
+    /// Concise key representing the option values for stream reconfiguration checks.
+    var sourceKey: String {
+        [hideApp, showMenuBar, showDockAndSwitcher, showNotifications, showControlCenterAndSpotlight, showCursor]
+            .map { $0 ? "1" : "0" }
+            .joined()
+    }
+
+    static func load() -> ScreenCaptureOptions {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+              let options = try? JSONDecoder().decode(ScreenCaptureOptions.self, from: data)
+        else {
+            return ScreenCaptureOptions()
+        }
+        return options
+    }
+
+    func save() {
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+    }
 }
 
 /// Lists what can be captured.
@@ -50,15 +114,54 @@ enum CaptureSources {
         return displays + windows
     }
 
-    /// The content filter for a choice. Ciak's own windows are left out of
-    /// display recordings.
-    static func filter(for id: String, in content: SCShareableContent) -> SCContentFilter? {
+    /// The content filter for a choice. Display recordings respect `options`
+    /// for app/system UI visibility and menu bar inclusion.
+    static func filter(for id: String, in content: SCShareableContent,
+                       options: ScreenCaptureOptions = ScreenCaptureOptions()) -> SCContentFilter? {
         if let display = content.displays.first(where: { "display-\($0.displayID)" == id }) {
-            let ciak = content.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
-            return SCContentFilter(display: display, excludingApplications: ciak, exceptingWindows: [])
+            let excludedIDs = options.excludedBundleIdentifiers
+            let excludedApps = content.applications.filter { excludedIDs.contains($0.bundleIdentifier) }
+            let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+            filter.includeMenuBar = options.showMenuBar
+            return filter
         }
         if let window = content.windows.first(where: { "window-\($0.windowID)" == id }) {
             return SCContentFilter(desktopIndependentWindow: window)
+        }
+        return nil
+    }
+
+    /// Top inset in points to crop out of a display recording when the menu bar
+    /// is turned off, removing both the menu bar and any MacBook notch strip.
+    @MainActor
+    static func menuBarCrop(for id: String, in content: SCShareableContent,
+                            options: ScreenCaptureOptions) -> CGFloat {
+        guard !options.showMenuBar,
+              let display = content.displays.first(where: { "display-\($0.displayID)" == id })
+        else { return 0 }
+        let screen = NSScreen.screens.first { screen in
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
+        }
+        let visibleTopGap = screen.map { max(0, $0.frame.maxY - $0.visibleFrame.maxY) } ?? 0
+        let notchTop = screen?.safeAreaInsets.top ?? 0
+        let standardBar = NSStatusBar.system.thickness
+        return ceil(max(visibleTopGap, notchTop, standardBar))
+    }
+
+    /// Global Quartz rect (top-left origin, points) of the captured display
+    /// (minus `topCrop`) or window, used to normalize cursor coordinates.
+    @MainActor
+    static func captureBounds(for id: String, in content: SCShareableContent, topCrop: CGFloat) -> CGRect? {
+        if let display = content.displays.first(where: { "display-\($0.displayID)" == id }) {
+            var f = display.frame
+            if topCrop > 0 && topCrop < f.height - 100 {
+                f.origin.y += topCrop
+                f.size.height -= topCrop
+            }
+            return f
+        }
+        if let window = content.windows.first(where: { "window-\($0.windowID)" == id }) {
+            return window.frame
         }
         return nil
     }

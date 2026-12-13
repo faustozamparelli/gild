@@ -22,6 +22,7 @@ final class AppState {
     var selectedScreenID: String?
     var cameras: [AVCaptureDevice] = []
     var selectedCameraID: String?
+    var captureOptions: ScreenCaptureOptions = ScreenCaptureOptions.load()
     var project: Project?
     /// Wall-clock start of the clip being recorded (for the elapsed timer).
     var clipStartDate: Date?
@@ -91,8 +92,20 @@ final class AppState {
         }
     }
 
-    /// Restarts the sources after the mode, screen or camera changed. Calls
-    /// run one at a time, and a call that changes nothing does nothing.
+    var isCapturingDisplay: Bool { selectedScreenID?.hasPrefix("display-") ?? false }
+
+    /// Updates screen-capture visibility options, persists them, and reapplies
+    /// capture sources when not actively recording.
+    func updateCaptureOptions(_ mutate: (inout ScreenCaptureOptions) -> Void) {
+        mutate(&captureOptions)
+        captureOptions.save()
+        if phase != .recording {
+            Task { await applySources() }
+        }
+    }
+
+    /// Restarts the sources after the mode, screen, camera or capture options
+    /// changed. Calls run one at a time, and a call that changes nothing does nothing.
     func applySources() async {
         let previous = configureTask
         let task = Task { @MainActor in
@@ -108,9 +121,10 @@ final class AppState {
 
     private func configureSources() async {
         guard phase != .recording else { return }
-        let key = [mode.rawValue, selectedScreenID, selectedCameraID]
+        let key = [mode.rawValue, selectedScreenID, selectedCameraID, captureOptions.sourceKey]
         guard key != appliedSources else { return }
-        guard let content, let id = selectedScreenID, let filter = CaptureSources.filter(for: id, in: content) else {
+        guard let content, let id = selectedScreenID,
+              let filter = CaptureSources.filter(for: id, in: content, options: captureOptions) else {
             message = "No screen to capture."
             return
         }
@@ -118,8 +132,13 @@ final class AppState {
         if mode.capturesCamera, camera == nil { message = "No camera found." }
         let wasStarting = phase == .starting
         do {
+            let topCrop = CaptureSources.menuBarCrop(for: id, in: content, options: captureOptions)
+            let captureBounds = CaptureSources.captureBounds(for: id, in: content, topCrop: topCrop)
             try await engine.configure(CaptureConfiguration(mode: mode, filter: filter, camera: camera,
-                                                            microphone: CaptureSources.defaultMicrophone()))
+                                                            microphone: CaptureSources.defaultMicrophone(),
+                                                            captureOptions: captureOptions,
+                                                            topCrop: topCrop,
+                                                            captureBounds: captureBounds))
             appliedSources = key
             if wasStarting { phase = .idle }
         } catch {
@@ -183,7 +202,10 @@ final class AppState {
             phase = .paused
         } else if let clip = project.clips.last(where: { !$0.isDeleted }) {
             // A clip still being finished is deleted when its file completes.
-            if clip.status == .complete { try? FileManager.default.removeItem(at: store.clipURL(clip, in: project)) }
+            if clip.status == .complete {
+                try? FileManager.default.removeItem(at: store.clipURL(clip, in: project))
+                try? FileManager.default.removeItem(at: CursorFiles.url(clipFileName: clip.fileName, projectFolder: store.folder(for: project.id)))
+            }
             project.clips.removeAll { $0.fileName == clip.fileName }
             onTakeDiscarded?(clip.fileName)
         }
@@ -217,8 +239,11 @@ final class AppState {
         guard var project else { return }
         let clip = Clip(fileName: String(format: "clip-%04d.mov", project.nextClipNumber), mode: mode, tracks: mode.tracks)
         let start = CaptureEngine.hostNow
+        let cursorURL = clip.tracks.contains(.screen)
+            ? CursorFiles.url(clipFileName: clip.fileName, projectFolder: store.folder(for: project.id))
+            : nil
         do {
-            try engine.startClip(url: store.clipURL(clip, in: project), roles: clip.tracks, start: start)
+            try engine.startClip(url: store.clipURL(clip, in: project), roles: clip.tracks, start: start, cursorURL: cursorURL)
         } catch {
             message = error.localizedDescription
             return
@@ -254,6 +279,7 @@ final class AppState {
             if let project, url.deletingLastPathComponent().path == store.clipsFolder(for: project.id).path,
                !project.uses(url.lastPathComponent) {
                 try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: CursorFiles.url(clipFileName: url.lastPathComponent, projectFolder: store.folder(for: project.id)))
             }
             return
         }
@@ -262,7 +288,9 @@ final class AppState {
             project.clips[index].status = .complete
             project.clips[index].duration = duration
         case .failure(let error):
-            try? FileManager.default.removeItem(at: store.clipURL(project.clips[index], in: project))
+            let failedClip = project.clips[index]
+            try? FileManager.default.removeItem(at: store.clipURL(failedClip, in: project))
+            try? FileManager.default.removeItem(at: CursorFiles.url(clipFileName: failedClip.fileName, projectFolder: store.folder(for: project.id)))
             project.clips.remove(at: index)
             message = "Clip could not be saved: \(error.localizedDescription)"
         }

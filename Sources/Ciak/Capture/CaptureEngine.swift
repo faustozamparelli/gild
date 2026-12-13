@@ -8,6 +8,11 @@ struct CaptureConfiguration {
     var filter: SCContentFilter
     var camera: AVCaptureDevice?
     var microphone: AVCaptureDevice?
+    var captureOptions: ScreenCaptureOptions = ScreenCaptureOptions()
+    /// Top points to crop from a display stream (e.g. macOS menu bar + notch strip).
+    var topCrop: CGFloat = 0
+    /// Global Quartz rect of the captured screen or window, for cursor tracking.
+    var captureBounds: CGRect? = nil
 }
 
 /// Microphone level of the latest buffers, in dBFS (0 = full scale).
@@ -45,6 +50,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
     private var configuration: CaptureConfiguration?
 
     // Capture-queue state.
+    private var captureBounds: CGRect?
+    private var cursorRecorder: CursorRecorder?
     private var screenFormat: VideoFormat?
     private var cameraFormat: VideoFormat?
     private var cameraClock: CMClock?
@@ -61,11 +68,16 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
     /// (Re)starts the sources for `configuration`. Call only while not recording.
     func configure(_ configuration: CaptureConfiguration) async throws {
         self.configuration = configuration
+        queue.sync { captureBounds = configuration.captureBounds }
         try await configureCamera(configuration)
         try await configureStream(configuration)
     }
 
     func shutdown() async {
+        queue.sync {
+            cursorRecorder?.cancel()
+            cursorRecorder = nil
+        }
         if let stream { try? await stream.stopCapture() }
         stream = nil
         let session = cameraSession
@@ -81,7 +93,16 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         let config = SCStreamConfiguration()
         var format: VideoFormat?
         if configuration.mode.capturesScreen {
-            let size = Self.screenSize(points: filter.contentRect.size, scale: CGFloat(filter.pointPixelScale))
+            let full = filter.contentRect.size
+            let crop = min(max(0, configuration.topCrop), max(0, full.height - 100))
+            let capturePoints: CGSize
+            if crop > 0 {
+                config.sourceRect = CGRect(x: 0, y: crop, width: full.width, height: full.height - crop)
+                capturePoints = CGSize(width: full.width, height: full.height - crop)
+            } else {
+                capturePoints = full
+            }
+            let size = Self.screenSize(points: capturePoints, scale: CGFloat(filter.pointPixelScale))
             format = VideoFormat(width: size.width, height: size.height, frameRate: 60,
                                  bitRate: size.width * size.height * 5)
             config.width = size.width
@@ -95,7 +116,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         }
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.queueDepth = 6
-        config.showsCursor = true
+        config.showsCursor = configuration.captureOptions.showCursor
         config.capturesAudio = true
         config.sampleRate = 48_000
         config.channelCount = 2
@@ -126,31 +147,38 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
     private func configureCamera(_ configuration: CaptureConfiguration) async throws {
         let session = cameraSession
         guard configuration.mode.capturesCamera, let device = configuration.camera else {
-            await Task.detached { session.stopRunning() }.value
+            if session.isRunning {
+                await Task.detached { session.stopRunning() }.value
+            }
             queue.sync { cameraFormat = nil; recent[.camera] = nil }
             return
         }
-        session.beginConfiguration()
-        if cameraInput?.device != device {
-            if let cameraInput { session.removeInput(cameraInput) }
-            let input = try AVCaptureDeviceInput(device: device)
-            guard session.canAddInput(input) else { throw CaptureError.missingSource("camera") }
-            session.addInput(input)
-            cameraInput = input
-        }
-        if !session.outputs.contains(cameraOutput) {
-            cameraOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
-            cameraOutput.alwaysDiscardsLateVideoFrames = true
-            cameraOutput.setSampleBufferDelegate(self, queue: queue)
-            if session.canAddOutput(cameraOutput) { session.addOutput(cameraOutput) }
-        }
-        let format = try Self.selectCameraFormat(device)
-        session.commitConfiguration()
-        let clock = session.synchronizationClock
-        queue.sync {
-            cameraFormat = format
-            cameraClock = clock
-            recent[.camera] = nil
+        let needsConfigure = cameraInput?.device != device
+            || !session.outputs.contains(cameraOutput)
+            || queue.sync { cameraFormat == nil }
+        if needsConfigure {
+            session.beginConfiguration()
+            if cameraInput?.device != device {
+                if let cameraInput { session.removeInput(cameraInput) }
+                let input = try AVCaptureDeviceInput(device: device)
+                guard session.canAddInput(input) else { throw CaptureError.missingSource("camera") }
+                session.addInput(input)
+                cameraInput = input
+            }
+            if !session.outputs.contains(cameraOutput) {
+                cameraOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+                cameraOutput.alwaysDiscardsLateVideoFrames = true
+                cameraOutput.setSampleBufferDelegate(self, queue: queue)
+                if session.canAddOutput(cameraOutput) { session.addOutput(cameraOutput) }
+            }
+            let format = try Self.selectCameraFormat(device)
+            session.commitConfiguration()
+            let clock = session.synchronizationClock
+            queue.sync {
+                cameraFormat = format
+                cameraClock = clock
+                recent[.camera] = nil
+            }
         }
         if !session.isRunning {
             await Task.detached { session.startRunning() }.value
@@ -189,11 +217,23 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
 
     /// Starts writing a new clip at host time `start`. Returns once the
     /// writer is ready; samples from `start` on go into the file.
-    func startClip(url: URL, roles: [TrackRole], start: CMTime) throws {
+    func startClip(url: URL, roles: [TrackRole], start: CMTime, cursorURL: URL? = nil) throws {
         try queue.sync {
             if let current { current.cancel() }
+            cursorRecorder?.cancel()
+            cursorRecorder = nil
             let writer = try ClipWriter(url: url, roles: roles, start: start, screen: screenFormat, camera: cameraFormat)
             current = writer
+            if roles.contains(.screen), let cursorURL, let bounds = captureBounds {
+                let recorder = CursorRecorder(
+                    captureBounds: bounds,
+                    clipFileName: url.lastPathComponent,
+                    startHostTime: start.seconds,
+                    sidecarURL: cursorURL
+                )
+                recorder.start()
+                cursorRecorder = recorder
+            }
             // Replay what already arrived around `start`: the last frame of
             // each video source (shown from `start`) and recent audio.
             for role in roles {
@@ -216,10 +256,14 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         queue.async { [self] in
             let done: (Result<Double, Error>) -> Void = { result in DispatchQueue.main.async { completion(result) } }
             guard let writer = current else {
+                cursorRecorder?.cancel()
+                cursorRecorder = nil
                 done(.failure(CaptureError.writer("no clip is being recorded")))
                 return
             }
             current = nil
+            cursorRecorder?.finish()
+            cursorRecorder = nil
             writer.requestEnd(at: end)
             finishing.append(writer)
             pendingCompletions[ObjectIdentifier(writer)] = done
@@ -245,6 +289,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         queue.sync {
             current?.cancel()
             current = nil
+            cursorRecorder?.cancel()
+            cursorRecorder = nil
         }
     }
 
@@ -286,6 +332,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         if let current, let error = current.failure {
             self.current = nil
             current.cancel()
+            cursorRecorder?.cancel()
+            cursorRecorder = nil
             report("Recording failed: \(error.localizedDescription)")
         }
         for writer in finishing {

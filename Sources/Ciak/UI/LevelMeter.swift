@@ -17,26 +17,50 @@ struct LevelMeter: NSViewRepresentable {
 
     final class MeterView: NSView {
         private let fill = CALayer()
+        private var lastLevel = AudioLevel()
 
         override init(frame: NSRect) {
             super.init(frame: frame)
             wantsLayer = true
-            layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
             layer?.cornerRadius = 3
             fill.cornerRadius = 3
             fill.anchorPoint = .zero
             layer?.addSublayer(fill)
+            updateTrackColor()
         }
 
         required init?(coder: NSCoder) { fatalError("not used") }
 
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            updateTrackColor()
+            show(lastLevel)
+        }
+
+        override func layout() {
+            super.layout()
+            show(lastLevel)
+        }
+
+        private func updateTrackColor() {
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+                CATransaction.commit()
+            }
+        }
+
         func show(_ level: AudioLevel) {
+            lastLevel = level
             let fraction = CGFloat(max(0, min(1, (level.peak + 60) / 60)))
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            fill.frame = CGRect(x: 0, y: 0, width: bounds.width * fraction, height: bounds.height)
-            fill.backgroundColor = (level.peak > -6 ? NSColor.systemRed : NSColor.systemGreen).cgColor
-            CATransaction.commit()
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                fill.frame = CGRect(x: 0, y: 0, width: bounds.width * fraction, height: bounds.height)
+                fill.backgroundColor = (level.peak > -6 ? NSColor.systemRed : NSColor.systemGreen).cgColor
+                CATransaction.commit()
+            }
         }
     }
 }
