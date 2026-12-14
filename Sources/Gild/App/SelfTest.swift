@@ -267,6 +267,8 @@ struct EditorSelfTest {
         editor.setLayout(.face, for: clips[0].id)
         editor.applyCuts(clipID: clips[1].id, ranges: [(clips[1].trimIn + 0.3)...(clips[1].trimIn + 0.8)])
         editor.setSpeed(1.5, for: clips[2].id)
+        // Clip 3 is muted on its own: its stretch of the export must be silent.
+        editor.setMuted(microphone: true, systemAudio: true, for: [clips[2].id])
         let edited = state.project!.editedClips
         for (i, clip) in edited.enumerated() {
             log.note("edited clip \(i + 1): \(clip.fileName) kept \(clip.keptRanges.map { String(format: "%.3f-%.3f", $0.start, $0.end) }) speed \(clip.speed) layout \(clip.layoutOverride?.rawValue ?? "default") -> \(String(format: "%.3f", clip.editedDuration)) s")
@@ -305,6 +307,13 @@ struct EditorSelfTest {
             let audio = formats.first?.audioStreamBasicDescription
             log.note("track \(track.mediaType.rawValue) \(codec) \(track.mediaType == .video ? "\(Int(size.width))x\(Int(size.height)) \(rate) fps" : "\(audio.map { "\(Int($0.mSampleRate)) Hz \($0.mChannelsPerFrame) ch" } ?? "")")")
         }
+        // Peak level in the middle half of clip 2 (sound on) and clip 3 (muted).
+        if edited.count == 3 {
+            let clip2Start = edited[0].editedDuration, clip3Start = clip2Start + edited[1].editedDuration
+            let on = await Self.peakDB(asset: asset, from: clip2Start + edited[1].editedDuration * 0.25, length: edited[1].editedDuration * 0.5)
+            let muted = await Self.peakDB(asset: asset, from: clip3Start + edited[2].editedDuration * 0.25, length: edited[2].editedDuration * 0.5)
+            log.note("\(muted < -80 && muted < on ? "OK" : "FAIL"): muted clip is silent (peak \(String(format: "%.1f", muted)) dB vs \(String(format: "%.1f", on)) dB in an unmuted clip)")
+        }
         let ok = abs(duration - expected) <= 0.05
         log.note("duration \(String(format: "%.3f", duration)) s (expected \(String(format: "%.3f", expected))): \(ok ? "OK" : "FAIL")")
 
@@ -318,6 +327,32 @@ struct EditorSelfTest {
                 log.note("frame \(i + 1) at \(String(format: "%.2f", time)) s -> \(png.path)")
             }
         }
+    }
+
+    /// Loudest sample (dBFS) of the first audio track between `from` and `from + length` seconds.
+    private static func peakDB(asset: AVURLAsset, from: Double, length: Double) async -> Double {
+        guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
+              let reader = try? AVAssetReader(asset: asset) else { return 0 }
+        reader.timeRange = CMTimeRange(start: CMTime(seconds: from, preferredTimescale: 48_000),
+                                       duration: CMTime(seconds: length, preferredTimescale: 48_000))
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false,
+        ])
+        reader.add(output)
+        guard reader.startReading() else { return 0 }
+        var peak: Float = 0
+        while let buffer = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+            var length = 0
+            var pointer: UnsafeMutablePointer<CChar>?
+            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length,
+                                              dataPointerOut: &pointer) == noErr, let pointer else { continue }
+            pointer.withMemoryRebound(to: Float.self, capacity: length / 4) { samples in
+                for i in 0..<(length / 4) { peak = max(peak, abs(samples[i])) }
+            }
+        }
+        return peak > 0 ? 20 * log10(Double(peak)) : -120
     }
 
     func runUI() async {

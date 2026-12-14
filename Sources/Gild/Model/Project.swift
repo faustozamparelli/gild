@@ -149,6 +149,10 @@ struct Clip: Codable, Identifiable, Hashable {
     var cuts: [ClipRange] = []
     /// Playback rate of the whole clip (1 = normal; audio keeps its pitch).
     var speed: Double = 1
+    /// Silences this clip's microphone track in the edited video.
+    var microphoneMuted = false
+    /// Silences this clip's Mac (system) audio track in the edited video.
+    var systemAudioMuted = false
 
     var hasScreen: Bool { tracks.contains(.screen) }
     var hasCamera: Bool { tracks.contains(.camera) }
@@ -221,6 +225,8 @@ struct Project: Codable, Identifiable {
     var clips: [Clip] = []
     /// Look of the edited video (background, padding, camera bubble, audio levels).
     var style = VideoStyle()
+    /// When the project was last exported.
+    var exportedAt: Date?
 
     var completeClips: [Clip] { clips.filter { $0.status == .complete && !$0.isDeleted } }
     var recordedDuration: Double {
@@ -275,6 +281,8 @@ extension Clip {
         cuts = (try? c.decodeIfPresent([ClipRange].self, forKey: .cuts)) ?? []
         let rawSpeed = (try? c.decodeIfPresent(Double.self, forKey: .speed)) ?? 1
         speed = rawSpeed.isFinite ? min(max(rawSpeed, 0.25), 4.0) : 1
+        microphoneMuted = (try? c.decodeIfPresent(Bool.self, forKey: .microphoneMuted)) ?? false
+        systemAudioMuted = (try? c.decodeIfPresent(Bool.self, forKey: .systemAudioMuted)) ?? false
     }
 }
 
@@ -290,5 +298,6 @@ extension Project {
         nextClipNumber = try c.decodeIfPresent(Int.self, forKey: .nextClipNumber) ?? 1
         clips = try c.decodeIfPresent([Clip].self, forKey: .clips) ?? []
         style = try c.decodeIfPresent(VideoStyle.self, forKey: .style) ?? VideoStyle()
+        exportedAt = try? c.decodeIfPresent(Date.self, forKey: .exportedAt)
     }
 }

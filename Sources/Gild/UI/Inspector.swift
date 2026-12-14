@@ -471,7 +471,14 @@ private struct LookSection: View {
             || editor.state.project?.clips.contains { $0.layoutOverride?.supportsSwap == true } == true
 
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader("Look")
+            SectionHeader("Look") {
+                Button("Reset") { editor.resetLook() }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .disabled(style == style.withDefaultLook)
+                    .help("Put layout, background, padding, corners, shadow and camera settings back to Gild's defaults (for this project and new recordings)")
+            }
 
             // 3-column visual layout grid for all ClipLayouts
             LazyVGrid(columns: columns, spacing: 6) {
@@ -576,6 +583,8 @@ private struct LookSection: View {
                     if showsFloatingControls {
                         let sizeLabel = style.layout == .faceWithScreen ? "Screen PiP size" : "Camera size"
                         sliderRow(sizeLabel, value: editor.styleBinding(\.bubbleSize), range: 0.15...0.5, readout: "\(Int((style.bubbleSize * 100).rounded()))%")
+                        let marginLabel = style.layout == .faceWithScreen ? "Screen PiP padding" : "Camera padding"
+                        sliderRow(marginLabel, value: editor.styleBinding(\.cameraMargin), range: 0...200, readout: "\(Int(style.cameraMargin)) px")
                     }
                 }
             }
@@ -1055,32 +1064,78 @@ private struct LayoutPreviewIcon: View {
 
 // MARK: Audio & Export sections
 
+/// With clips selected: turn their microphone / Mac audio off or on, for
+/// those clips only. With none selected: the project's levels, each with an
+/// on/off switch that keeps the slider where it was.
 private struct AudioSection: View {
     let editor: Editor
 
     var body: some View {
-        let style = editor.style
+        let selected = editor.selectedClips
         VStack(alignment: .leading, spacing: 10) {
-            SectionHeader("Audio")
-            volumeSlider("Microphone", value: editor.styleBinding(\.microphoneVolume), level: style.microphoneVolume)
-            volumeSlider("Mac audio", value: editor.styleBinding(\.systemVolume), level: style.systemVolume)
+            if selected.isEmpty {
+                SectionHeader("Audio")
+                projectRow("Microphone", volume: \.microphoneVolume, muted: \.microphoneMuted)
+                projectRow("Mac audio", volume: \.systemVolume, muted: \.systemMuted)
+            } else {
+                SectionHeader(selected.count == 1 ? "Audio — this clip" : "Audio — \(selected.count) clips")
+                let ids = Set(selected.map(\.id))
+                let withMic = selected.filter { $0.tracks.contains(.microphone) }
+                let withSystem = selected.filter { $0.tracks.contains(.systemAudio) }
+                if !withMic.isEmpty {
+                    clipRow("Microphone", isOn: withMic.contains { !$0.microphoneMuted }) {
+                        editor.setMuted(microphone: !$0, for: ids)
+                    }
+                }
+                if !withSystem.isEmpty {
+                    clipRow("Mac audio", isOn: withSystem.contains { !$0.systemAudioMuted }) {
+                        editor.setMuted(systemAudio: !$0, for: ids)
+                    }
+                }
+                Text("Applies to the selected \(selected.count == 1 ? "clip" : "clips") only. Clear the selection (Esc) for the project's levels.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
     }
 
-    private func volumeSlider(_ title: String, value: Binding<Double>, level: Double) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+    private func clipRow(_ title: String, isOn: Bool, set: @escaping (Bool) -> Void) -> some View {
+        InspectorRow(label: title) {
+            Toggle(title, isOn: Binding(get: { isOn }, set: set))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .help("Turn \(title.lowercased()) on or off for the selected clips")
+    }
+
+    private func projectRow(_ title: String, volume: WritableKeyPath<VideoStyle, Double>,
+                            muted: WritableKeyPath<VideoStyle, Bool>) -> some View {
+        let style = editor.style
+        let isOn = !style[keyPath: muted]
+        return VStack(alignment: .leading, spacing: 3) {
             HStack {
+                Toggle(title, isOn: Binding(
+                    get: { isOn },
+                    set: { on in editor.editStyle { $0[keyPath: muted] = !on } }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .help("Turn \(title.lowercased()) on or off for the whole project")
                 Text(title).font(.system(size: 12))
                 Spacer()
-                Text("\(Int((level * 100).rounded()))%")
+                Text(isOn ? "\(Int((style[keyPath: volume] * 100).rounded()))%" : "Off")
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            Slider(value: value, in: 0...2)
+            Slider(value: editor.styleBinding(volume), in: 0...2)
                 .controlSize(.small)
+                .disabled(!isOn)
         }
     }
 }
@@ -1100,16 +1155,6 @@ private struct ExportSection: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
             }
-            InspectorRow(label: "Keep clips after export") {
-                Toggle("Keep clips after export", isOn: Binding(
-                    get: { editor.keepClipsAfterExport },
-                    set: { editor.keepClipsAfterExport = $0 }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-            }
-            .help("Keep recorded clips on disk after exporting instead of deleting the project")
             InspectorRow(label: "Export .srt subtitles") {
                 Toggle("Export .srt subtitles", isOn: Binding(
                     get: { editor.exportSRT },

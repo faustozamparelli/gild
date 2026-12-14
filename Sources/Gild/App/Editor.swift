@@ -32,13 +32,8 @@ final class Editor {
     /// Observed mirror of `VideoStyle.lastUsed` so style toggles update live before a project exists.
     private var defaultStyle: VideoStyle = VideoStyle.lastUsed
     var exportsHEVC = false
-    /// Keep the project's recorded clips on disk after an interactive export (opt-in cleanup).
-    var keepClipsAfterExport: Bool = UserDefaults.standard.object(forKey: "ciak.keepClipsAfterExport") as? Bool ?? true {
-        didSet {
-            guard keepClipsAfterExport != oldValue else { return }
-            UserDefaults.standard.set(keepClipsAfterExport, forKey: "ciak.keepClipsAfterExport")
-        }
-    }
+    /// Shows the projects screen in place of the editor.
+    var showsProjects = false
     /// Write a sibling `.srt` subtitle file alongside the exported MP4.
     var exportSRT: Bool = UserDefaults.standard.object(forKey: "ciak.exportSRT") as? Bool ?? false {
         didSet {
@@ -576,6 +571,17 @@ final class Editor {
         }
     }
 
+    /// Turns the microphone and/or Mac audio of clips `ids` off or back on.
+    func setMuted(microphone: Bool? = nil, systemAudio: Bool? = nil, for ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        edit { clips in
+            for index in clips.indices where ids.contains(clips[index].id) {
+                if let microphone { clips[index].microphoneMuted = microphone }
+                if let systemAudio { clips[index].systemAudioMuted = systemAudio }
+            }
+        }
+    }
+
     func setAutoZoom(_ override: Bool?, for id: UUID) {
         setAutoZoom(override, for: Set([id]))
     }
@@ -619,6 +625,7 @@ final class Editor {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let handled = MainActor.assumeIsolated { () -> Bool in
                 guard let self,
+                      !self.showsProjects,
                       NSApp.modalWindow == nil,
                       let window = event.window,
                       window == NSApp.mainWindow,
@@ -750,8 +757,8 @@ final class Editor {
 
     private static let lastExportFolderKey = "gild.lastExportFolder"
 
-    /// Asks where to save, exports, and deletes the project's clips only if
-    /// the user opted out of `keepClipsAfterExport`.
+    /// Asks where to save and exports. The project is kept; the export
+    /// banner offers to delete it.
     func export() {
         guard canExport, let project else { return }
         player.pause()
@@ -766,13 +773,12 @@ final class Editor {
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
         UserDefaults.standard.set(url.deletingLastPathComponent().path, forKey: Self.lastExportFolderKey)
-        let deleteAfter = !keepClipsAfterExport
         exportTask?.cancel()
         let taskID = UUID()
         exportTaskID = taskID
         exportTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = await self.export(to: url, deleteProject: deleteAfter)
+            _ = await self.export(to: url, deleteProject: false)
             if self.exportTaskID == taskID {
                 self.exportTask = nil
                 self.exportTaskID = nil
@@ -906,6 +912,9 @@ final class Editor {
         }
         let seconds = Date().timeIntervalSince(start)
         state.message = nil
+        if !deleteProject, state.project?.id == currentProject.id {
+            state.updateProject { $0.exportedAt = Date() }
+        }
         if deleteProject {
             do {
                 try state.deleteExportedProject(id: currentProject.id, store: exportStore)
@@ -950,6 +959,49 @@ final class Editor {
         }
     }
 
+    /// Deletes a project with everything it owns (clips, transcripts, cursor
+    /// data, edits, and background pictures no other project uses). Exported
+    /// videos are not touched. With no project left open, shows the projects.
+    func deleteProjectCompletely(id: UUID) {
+        let wasOpen = state.project?.id == id
+        let background = (wasOpen ? state.project : try? state.store.load(id: id))?.style.backgroundImagePath
+        do {
+            // Nothing else opens in its place: the user picks from the projects.
+            try state.deleteProject(id: id, openNext: false)
+        } catch {
+            state.message = "Cannot delete project: \(error.localizedDescription)"
+            return
+        }
+        if wasOpen {
+            exportBanner = nil
+            projectChanged()
+            showsProjects = true
+        }
+        // Its own background picture goes now (if nothing else uses it), not
+        // after the usual 30-day grace for pictures.
+        pruneUnusedBackgroundImages(removingNow: background.map { [$0] } ?? [])
+    }
+
+    /// Writes the project now (it also saves itself after every change).
+    func saveProject() {
+        guard state.project != nil else { return }
+        flushPendingSave()
+        let note = "Project saved. Gild reopens it next time."
+        state.message = note
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            if self?.state.message == note { self?.state.message = nil }
+        }
+    }
+
+    /// Puts every Look setting back to Gild's defaults (new projects start
+    /// with it too); audio, captions, speed and watermark stay as they are.
+    func resetLook() {
+        editStyle { $0 = $0.withDefaultLook }
+        flushPendingSave()
+        pruneUnusedBackgroundImages()
+    }
+
     /// Clears the chosen background image and prunes unreferenced files from `Backgrounds/`.
     func removeBackgroundImage() {
         editStyle { $0.backgroundImagePath = nil }
@@ -962,7 +1014,7 @@ final class Editor {
     /// days (a project in a previously used folder or on an unplugged drive
     /// may still need them). Skips pruning if any projects folder cannot be
     /// listed or any project cannot be decoded.
-    private func pruneUnusedBackgroundImages() {
+    private func pruneUnusedBackgroundImages(removingNow: Set<String> = []) {
         let fm = FileManager.default
         let folder = backgroundsFolder
         let dateKeys: Set<URLResourceKey> = [.contentModificationDateKey, .creationDateKey, .attributeModificationDateKey]
@@ -996,7 +1048,12 @@ final class Editor {
             }
         }
         let cutoff = Date().addingTimeInterval(-30 * 24 * 3600)
+        let immediate = Set(removingNow.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
         for file in files where !referenced.contains(file.standardizedFileURL.path) {
+            if immediate.contains(file.standardizedFileURL.path) {
+                try? fm.removeItem(at: file)
+                continue
+            }
             guard let values = try? file.resourceValues(forKeys: dateKeys) else { continue }
             let newest = [values.contentModificationDate, values.creationDate, values.attributeModificationDate]
                 .compactMap { $0 }.max()

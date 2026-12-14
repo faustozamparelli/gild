@@ -31,6 +31,12 @@ struct MainView: View {
             }
         }
         .frame(minWidth: 1100, minHeight: 720)
+        // The projects screen covers the editor, which stays loaded underneath.
+        .overlay {
+            if editor.showsProjects {
+                ProjectsHome(editor: editor, theme: theme)
+            }
+        }
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -74,7 +80,6 @@ private struct TopBar: View {
     @Bindable var state: AppState
     let theme: Theme
 
-    @ViewState private var showsProjects = false
     @ViewState private var showsCaptureOptions = false
     @ViewState private var showsShortcuts = false
     private var systemEffects: SystemCaptureEffects { .shared }
@@ -102,17 +107,14 @@ private struct TopBar: View {
         let projectsLocked = (state.phase != .idle && state.phase != .paused) || editor.exportProgress != nil
         return HStack(spacing: 8) {
             Button {
-                showsProjects.toggle()
+                editor.showsProjects = true
             } label: {
                 Image(systemName: "folder")
                     .frame(width: 24, height: 22)
             }
             .buttonStyle(.bordered)
             .disabled(projectsLocked)
-            .help(state.project.map { "Projects — \($0.name) (⌘N: new project)" } ?? "Projects (⌘N: new project)")
-            .popover(isPresented: $showsProjects, arrowEdge: .bottom) {
-                ProjectsPopover(state: state, theme: theme, isPresented: $showsProjects)
-            }
+            .help(state.project.map { "All projects — \($0.name) is open (⌘O)" } ?? "All projects (⌘O)")
 
             Picker("Mode", selection: $state.mode) {
                 ForEach(RecordingMode.allCases) { Text($0.title).tag($0) }
@@ -277,9 +279,7 @@ private struct TopBar: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(!editor.canExport)
-            .help(editor.keepClipsAfterExport
-                ? "Save the finished video as MP4 (⌘E)"
-                : "Save the finished video as MP4; the recorded clips are then deleted (⌘E)")
+            .help("Save the finished video as MP4 (⌘E)")
 
             if editor.exportProgress != nil {
                 Button("Cancel") {
@@ -305,240 +305,6 @@ private struct TopBar: View {
         .popover(isPresented: $showsShortcuts, arrowEdge: .bottom) {
             ShortcutsPopover()
         }
-    }
-}
-
-private struct ProjectsPopover: View {
-    let state: AppState
-    let theme: Theme
-    @Binding var isPresented: Bool
-
-    @ViewState private var projects: [Project] = []
-    @ViewState private var hoveredID: UUID?
-    @ViewState private var renamingID: UUID?
-    @ViewState private var renameText = ""
-    @ViewState private var confirmingDeleteID: UUID?
-    @FocusState private var isRenameFocused: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Projects")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    if state.createNewProject() != nil {
-                        projects = state.availableProjects()
-                    }
-                } label: {
-                    Label("New Project", systemImage: "plus")
-                }
-                .controlSize(.small)
-            }
-
-            if projects.isEmpty {
-                Text("No saved projects yet. Click New Project or Record to start one.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 12)
-            } else {
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(spacing: 4) {
-                        ForEach(projects) { project in
-                            projectRow(project)
-                        }
-                    }
-                }
-                .frame(maxHeight: 260)
-            }
-
-            Rectangle().fill(theme.divider).frame(height: 1)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text("FOLDER")
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(0.6)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if state.hasCustomProjectsFolder {
-                        Button("Reset") {
-                            state.resetProjectsFolder()
-                            projects = state.availableProjects()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .help("Reset to default Application Support folder")
-                    }
-                    Button("Change…") {
-                        isPresented = false
-                        DispatchQueue.main.async {
-                            state.chooseProjectsFolder()
-                        }
-                    }
-                    .controlSize(.mini)
-                }
-
-                Button {
-                    state.revealProjectsFolder()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Text(state.store.displayPath)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer(minLength: 2)
-                        Image(systemName: "arrow.up.forward.square")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Open projects folder in Finder")
-            }
-        }
-        .padding(14)
-        .frame(width: 300)
-        .onAppear { projects = state.availableProjects() }
-        .onChange(of: state.project?.id) { _, _ in
-            projects = state.availableProjects()
-        }
-        .onChange(of: state.store.root) { _, _ in
-            projects = state.availableProjects()
-        }
-    }
-
-    private func projectRow(_ project: Project) -> some View {
-        let isActive = state.project?.id == project.id
-        let clipCount = project.editedClips.count
-        let hovered = hoveredID == project.id
-        let isRenaming = renamingID == project.id
-        let isConfirmingDelete = confirmingDeleteID == project.id
-
-        return HStack(spacing: 6) {
-            if isRenaming {
-                TextField("Project name", text: $renameText)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .focused($isRenameFocused)
-                    .onAppear { isRenameFocused = true }
-                    .onSubmit { commitRename(project.id) }
-                    .onExitCommand { cancelRename() }
-                Button("Cancel") { cancelRename() }
-                    .controlSize(.small)
-                    .keyboardShortcut(.cancelAction)
-                Button("Save") { commitRename(project.id) }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            } else if isConfirmingDelete {
-                Text("Delete \"\(project.name)\"?")
-                    .font(.callout)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                Button("Cancel") { confirmingDeleteID = nil }
-                    .controlSize(.small)
-                    .keyboardShortcut(.cancelAction)
-                Button("Delete", role: .destructive) {
-                    confirmingDeleteID = nil
-                    do {
-                        try state.deleteProject(id: project.id)
-                        projects = state.availableProjects()
-                    } catch {
-                        state.message = "Cannot delete project: \(error.localizedDescription)"
-                    }
-                }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-            } else {
-                Button {
-                    state.switchProject(to: project.id)
-                    isPresented = false
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .opacity(isActive ? 1 : 0)
-                            .frame(width: 14)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(project.name)
-                                .font(.callout.weight(isActive ? .semibold : .regular))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Text("\(clipCount) \(clipCount == 1 ? "clip" : "clips") · \(formatTime(project.editedDuration))")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    confirmingDeleteID = nil
-                    renameText = project.name
-                    renamingID = project.id
-                    isRenameFocused = true
-                } label: {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.borderless)
-                .help("Rename project")
-
-                Button {
-                    renamingID = nil
-                    confirmingDeleteID = project.id
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.borderless)
-                .help("Delete project")
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isActive
-                    ? Color.accentColor.opacity(theme.isDark ? 0.16 : 0.10)
-                    : (hovered ? theme.surfaceHover : Color.clear))
-        )
-        .onHover { isHovering in
-            hoveredID = isHovering ? project.id : (hoveredID == project.id ? nil : hoveredID)
-        }
-    }
-
-    private func commitRename(_ id: UUID) {
-        state.renameProject(id: id, to: renameText)
-        renamingID = nil
-        isRenameFocused = false
-        projects = state.availableProjects()
-    }
-
-    private func cancelRename() {
-        renamingID = nil
-        isRenameFocused = false
     }
 }
 
@@ -644,6 +410,8 @@ private struct ShortcutsPopover: View {
         ]),
         Group(title: "Project", note: nil, rows: [
             ("⌘N", "New project"),
+            ("⌘O", "All projects"),
+            ("⌘S", "Save (also automatic)"),
             ("⌘E", "Export MP4"),
         ]),
     ]
@@ -741,6 +509,7 @@ private struct MicMeter: View {
 private struct PreviewArea: View {
     let editor: Editor
     let theme: Theme
+    @ViewState private var confirmsDelete = false
 
     var body: some View {
         let state = editor.state
@@ -805,6 +574,14 @@ private struct PreviewArea: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    if editor.state.project != nil {
+                        Button("Delete Project…", role: .destructive) {
+                            confirmsDelete = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Remove this project's clips, transcripts and edits from your Mac; the exported video stays")
+                    }
                     Button {
                         editor.exportBanner = nil
                     } label: {
@@ -827,6 +604,14 @@ private struct PreviewArea: View {
         }
         .aspectRatio(16 / 9, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .alert("Delete \"\(editor.state.project?.name ?? "")\"?", isPresented: $confirmsDelete) {
+            Button("Delete", role: .destructive) {
+                if let id = editor.state.project?.id { editor.deleteProjectCompletely(id: id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Its clips, transcripts and edits are removed from your Mac. The exported video stays where you saved it.")
+        }
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(theme.previewBorder, lineWidth: 1)
