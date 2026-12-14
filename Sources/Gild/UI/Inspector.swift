@@ -243,12 +243,6 @@ private struct ClipSection: View {
     let editor: Editor
     let theme: Theme
 
-    private enum MultiLayoutTag: Hashable {
-        case mixed
-        case projectDefault
-        case layout(ClipLayout)
-    }
-
     var body: some View {
         let clips = editor.selectedClips
         VStack(alignment: .leading, spacing: 12) {
@@ -266,34 +260,11 @@ private struct ClipSection: View {
     @ViewBuilder
     private func singleClipBody(_ clip: Clip) -> some View {
         let number = (editor.project?.editedClips.firstIndex(where: { $0.id == clip.id }) ?? 0) + 1
-        let singleLayoutChoices: [ClipLayout] = {
-            var choices = ClipLayout.allCases.filter { $0.resolved(hasScreen: clip.hasScreen, hasCamera: clip.hasCamera) == $0 }
-            if let override = clip.layoutOverride, !choices.contains(override) {
-                choices.append(override)
-            }
-            return choices
-        }()
-
         SectionHeader("Clip \(number)") {
             Text("\(formatDuration(clip.editedDuration)) of \(formatDuration(clip.duration))")
                 .font(.system(size: 11))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
-        }
-
-        InspectorRow(label: "Layout") {
-            Picker("Layout", selection: Binding(
-                get: { clip.layoutOverride },
-                set: { editor.setLayout($0, for: clip.id) }
-            )) {
-                Text("Project default").tag(ClipLayout?.none)
-                ForEach(singleLayoutChoices) {
-                    Text($0.title).tag(Optional($0))
-                }
-            }
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(maxWidth: 165)
         }
 
         if clip.tracks.contains(.screen) {
@@ -337,25 +308,6 @@ private struct ClipSection: View {
     @ViewBuilder
     private func multiClipBody(_ clips: [Clip]) -> some View {
         let totalEdited = clips.reduce(0.0) { $0 + $1.editedDuration }
-        let uniqueLayouts = Set(clips.map(\.layoutOverride))
-        let sharedLayoutOverride: ClipLayout? = uniqueLayouts.count == 1 ? (uniqueLayouts.first ?? nil) : nil
-        let layoutSelection: MultiLayoutTag = {
-            if uniqueLayouts.count == 1 {
-                return sharedLayoutOverride.map(MultiLayoutTag.layout) ?? .projectDefault
-            }
-            return .mixed
-        }()
-        let validLayouts = ClipLayout.allCases.filter { layout in
-            clips.allSatisfy { layout.resolved(hasScreen: $0.hasScreen, hasCamera: $0.hasCamera) == layout }
-        }
-        let layoutChoices: [ClipLayout] = {
-            var choices = validLayouts.isEmpty ? ClipLayout.allCases : validLayouts
-            if let shared = sharedLayoutOverride, !choices.contains(shared) {
-                choices.append(shared)
-            }
-            return choices
-        }()
-
         let commonSpeed: Double? = {
             guard let first = clips.first?.speed else { return nil }
             return clips.allSatisfy { abs($0.speed - first) < 0.001 } ? first : nil
@@ -368,30 +320,6 @@ private struct ClipSection: View {
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(Color.accentColor)
-        }
-
-        InspectorRow(label: "Layout") {
-            Picker("Layout", selection: Binding(
-                get: { layoutSelection },
-                set: { selection in
-                    switch selection {
-                    case .mixed: break
-                    case .projectDefault: editor.setLayout(nil, for: editor.selectedClipIDs)
-                    case .layout(let layout): editor.setLayout(layout, for: editor.selectedClipIDs)
-                    }
-                }
-            )) {
-                if layoutSelection == .mixed {
-                    Text("Mixed").tag(MultiLayoutTag.mixed)
-                }
-                Text("Project default").tag(MultiLayoutTag.projectDefault)
-                ForEach(layoutChoices) { layout in
-                    Text(layout.title).tag(MultiLayoutTag.layout(layout))
-                }
-            }
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(maxWidth: 165)
         }
 
         let screenClips = clips.filter { $0.tracks.contains(.screen) }
@@ -462,11 +390,19 @@ private struct LookSection: View {
 
     var body: some View {
         let style = editor.style
-        let showsBackdropControls = style.layout != .face && style.layout != .faceWithScreen
-        let showsShadowControl = style.layout != .face
-        let showsCameraControls = style.layout.usesCamera
-        let showsFloatingControls = style.layout.hasFloatingOverlay
-        let showsAutoZoomControls = style.layout.usesScreen
+        // With clips selected, the layout grid shows and sets their layout;
+        // everything else in Look stays project-wide.
+        let selectedClips = editor.selectedClips
+        let clipLayouts = Set(selectedClips.map {
+            ($0.layoutOverride ?? style.layout).resolved(hasScreen: $0.hasScreen, hasCamera: $0.hasCamera)
+        })
+        let shownLayout: ClipLayout? = selectedClips.isEmpty ? style.layout : (clipLayouts.count == 1 ? clipLayouts.first : nil)
+        let activeLayout = shownLayout ?? style.layout
+        let showsBackdropControls = activeLayout != .face && activeLayout != .faceWithScreen
+        let showsShadowControl = activeLayout != .face
+        let showsCameraControls = activeLayout.usesCamera
+        let showsFloatingControls = activeLayout.hasFloatingOverlay
+        let showsAutoZoomControls = activeLayout.usesScreen
         let showsSwapControl = style.layout.supportsSwap
             || editor.state.project?.clips.contains { $0.layoutOverride?.supportsSwap == true } == true
 
@@ -480,13 +416,39 @@ private struct LookSection: View {
                     .help("Put layout, background, padding, corners, shadow and camera settings back to Gild's defaults (for this project and new recordings)")
             }
 
+            HStack(spacing: 6) {
+                Text(selectedClips.isEmpty
+                     ? "Layout of the whole project"
+                     : selectedClips.count == 1 ? "Layout of the selected clip" : "Layout of the \(selectedClips.count) selected clips")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if selectedClips.contains(where: { $0.layoutOverride != nil }) {
+                    Button("Use project layout") {
+                        editor.setLayout(nil, for: editor.selectedClipIDs)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .help("Make the selected clips follow the project's layout (\(style.layout.title)) again")
+                }
+            }
+
             // 3-column visual layout grid for all ClipLayouts
             LazyVGrid(columns: columns, spacing: 6) {
                 ForEach(ClipLayout.allCases) { layout in
-                    let selected = style.layout == layout
+                    let selected = shownLayout == layout
                     let hovered = hoveredLayout == layout
+                    // A layout needs sources the clip recorded (no face layout for a screen-only clip).
+                    let possible = selectedClips.isEmpty || selectedClips.contains {
+                        layout.resolved(hasScreen: $0.hasScreen, hasCamera: $0.hasCamera) == layout
+                    }
                     Button {
-                        editor.editStyle { $0.layout = layout }
+                        if selectedClips.isEmpty {
+                            editor.editStyle { $0.layout = layout }
+                        } else {
+                            editor.setLayout(layout, for: editor.selectedClipIDs)
+                        }
                     } label: {
                         VStack(spacing: 4) {
                             LayoutPreviewIcon(layout: layout, selected: selected, theme: theme, swapSides: style.swapSides)
@@ -511,7 +473,11 @@ private struct LookSection: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .help(layout.title)
+                    .disabled(!possible)
+                    .opacity(possible ? 1 : 0.4)
+                    .help(possible
+                          ? (selectedClips.isEmpty ? "\(layout.title) for the whole project" : "\(layout.title) for the selected clip(s) only")
+                          : "\(layout.title) needs a source these clips didn't record")
                     .onHover { isHovering in
                         hoveredLayout = isHovering ? layout : (hoveredLayout == layout ? nil : hoveredLayout)
                     }
