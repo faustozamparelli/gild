@@ -736,7 +736,8 @@ final class Editor {
     // MARK: Export
 
     var canExport: Bool {
-        (state.phase == .idle || state.phase == .paused) && exportProgress == nil && !(project?.editedClips.isEmpty ?? true)
+        (state.phase == .idle || state.phase == .paused) && exportProgress == nil
+            && state.countdown == nil && state.importingCount == 0 && !(project?.editedClips.isEmpty ?? true)
     }
 
     /// Asks where to save, exports, and deletes the project's clips only if
@@ -784,7 +785,8 @@ final class Editor {
     /// project is then kept).
     @discardableResult
     func export(to url: URL, deleteProject: Bool = true) async -> Double? {
-        guard exportProgress == nil, state.phase == .idle || state.phase == .paused else { return nil }
+        guard exportProgress == nil, state.phase == .idle || state.phase == .paused,
+              state.countdown == nil, state.importingCount == 0 else { return nil }
         flushPendingSave()
         exportBanner = nil
         player.pause()

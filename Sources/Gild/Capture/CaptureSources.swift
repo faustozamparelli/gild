@@ -8,6 +8,39 @@ struct ScreenChoice: Identifiable, Hashable {
     let title: String
 }
 
+/// A rectangle of one display chosen by dragging over the screen. Recorded
+/// like a display capture cropped to `rect`.
+struct CaptureArea: Codable, Equatable, Sendable {
+    static let choiceID = "area"
+    private static let defaultsKey = "gild.captureArea"
+    /// Smallest side, in points, of an area worth recording.
+    static let minimumSide: CGFloat = 64
+
+    var displayID: CGDirectDisplayID
+    /// Display-local points, top-left origin (ScreenCaptureKit's `sourceRect`).
+    var rect: CGRect
+
+    var title: String { "Area (\(Int(rect.width))x\(Int(rect.height)))" }
+
+    static func load() -> CaptureArea? {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey) else { return nil }
+        return try? JSONDecoder().decode(CaptureArea.self, from: data)
+    }
+
+    func save() {
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+    }
+
+    /// `rect` clamped to a display of `size` points, or nil if too little is left
+    /// (the display shrank or changed since the area was chosen).
+    func clamped(to size: CGSize) -> CGRect? {
+        let r = rect.intersection(CGRect(origin: .zero, size: size)).integral
+        guard !r.isNull, r.width >= Self.minimumSide, r.height >= Self.minimumSide else { return nil }
+        return r
+    }
+}
+
 /// Visibility options for display captures and the mouse cursor.
 struct ScreenCaptureOptions: Codable, Equatable, Hashable, Sendable {
     /// Excludes Gild's own windows from display captures.
@@ -117,10 +150,15 @@ enum CaptureSources {
         try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
     }
 
-    /// Displays first, then normal on-screen app windows (not Gild's own).
-    static func screenChoices(in content: SCShareableContent) -> [ScreenChoice] {
-        let displays = content.displays.enumerated().map { index, display in
+    /// Displays first, then the selected area (if its display is still
+    /// connected), then normal on-screen app windows (not Gild's own).
+    static func screenChoices(in content: SCShareableContent, area: CaptureArea? = nil) -> [ScreenChoice] {
+        var displays = content.displays.enumerated().map { index, display in
             ScreenChoice(id: "display-\(display.displayID)", title: "Display \(index + 1) (\(display.width)x\(display.height))")
+        }
+        if let area, let display = content.displays.first(where: { $0.displayID == area.displayID }),
+           area.clamped(to: display.frame.size) != nil {
+            displays.append(ScreenChoice(id: CaptureArea.choiceID, title: area.title))
         }
         let windows = content.windows
             .filter { window in
@@ -140,8 +178,12 @@ enum CaptureSources {
     /// The content filter for a choice. Display recordings respect `options`
     /// for app/system UI visibility and menu bar inclusion.
     static func filter(for id: String, in content: SCShareableContent,
-                       options: ScreenCaptureOptions = ScreenCaptureOptions()) -> SCContentFilter? {
-        if let display = content.displays.first(where: { "display-\($0.displayID)" == id }) {
+                       options: ScreenCaptureOptions = ScreenCaptureOptions(),
+                       area: CaptureArea? = nil) -> SCContentFilter? {
+        let areaDisplay = id == CaptureArea.choiceID
+            ? area.flatMap { area in content.displays.first { $0.displayID == area.displayID } }
+            : nil
+        if let display = areaDisplay ?? content.displays.first(where: { "display-\($0.displayID)" == id }) {
             let excludedIDs = options.excludedBundleIdentifiers
             let excludedApps = content.applications.filter { app in
                 let bid = app.bundleIdentifier
@@ -181,7 +223,12 @@ enum CaptureSources {
     /// Global Quartz rect (top-left origin, points) of the captured display
     /// (minus `topCrop`) or window, used to normalize cursor coordinates.
     @MainActor
-    static func captureBounds(for id: String, in content: SCShareableContent, topCrop: CGFloat) -> CGRect? {
+    static func captureBounds(for id: String, in content: SCShareableContent, topCrop: CGFloat,
+                              areaRect: CGRect? = nil, areaDisplayID: CGDirectDisplayID? = nil) -> CGRect? {
+        if id == CaptureArea.choiceID {
+            guard let areaRect, let display = content.displays.first(where: { $0.displayID == areaDisplayID }) else { return nil }
+            return areaRect.offsetBy(dx: display.frame.minX, dy: display.frame.minY)
+        }
         if let display = content.displays.first(where: { "display-\($0.displayID)" == id }) {
             var f = display.frame
             if topCrop > 0 && topCrop < f.height - 100 {

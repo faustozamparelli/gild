@@ -1,12 +1,14 @@
 import AppKit
 import AVFoundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The single window: recording controls on top, the preview in the middle,
 /// the timeline at the bottom and the inspector on the right.
 struct MainView: View {
     let editor: Editor
     @Environment(\.colorScheme) private var colorScheme
+    @ViewState private var isDropTargeted = false
 
     var body: some View {
         let theme = Theme(colorScheme: colorScheme)
@@ -29,6 +31,32 @@ struct MainView: View {
             }
         }
         .frame(minWidth: 1100, minHeight: 720)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                    .overlay {
+                        Label("Add to the timeline", systemImage: "film.stack")
+                            .font(.title3.weight(.semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .padding(4)
+                    .allowsHitTesting(false)
+            }
+        }
+        // Videos recorded elsewhere, dropped from Finder, go to the end of the timeline.
+        .dropDestination(for: URL.self) { urls, _ in
+            let videos = urls.filter { url in
+                url.isFileURL && (UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) ?? false)
+            }
+            guard !videos.isEmpty, editor.state.phase == .idle || editor.state.phase == .paused,
+                  editor.state.countdown == nil, editor.exportProgress == nil else { return false }
+            Task { await editor.state.importVideos(videos) }
+            return true
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
+        }
         .background(theme.canvas)
         .background(WindowChromeConfigurator(colorScheme: colorScheme))
         .ignoresSafeArea(.container, edges: .top)
@@ -69,7 +97,8 @@ private struct TopBar: View {
     }
 
     private var sources: some View {
-        let locked = state.phase == .recording || state.phase == .starting || editor.exportProgress != nil
+        let locked = state.phase == .recording || state.phase == .starting || state.countdown != nil
+            || editor.exportProgress != nil
         let projectsLocked = (state.phase != .idle && state.phase != .paused) || editor.exportProgress != nil
         return HStack(spacing: 8) {
             Button {
@@ -102,6 +131,18 @@ private struct TopBar: View {
                 .frame(maxWidth: 165)
                 .disabled(locked)
                 .help("Screen or window to record")
+
+                Button {
+                    state.selectCaptureArea()
+                } label: {
+                    Image(systemName: "rectangle.dashed")
+                        .foregroundStyle(state.isCapturingArea ? Color.accentColor : Color.primary)
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.bordered)
+                .tint(state.isCapturingArea ? .accentColor : nil)
+                .disabled(locked)
+                .help("Select an area of the screen to record")
 
                 let customized = state.isCapturingDisplay
                     ? state.captureOptions.hasCustomVisibility
@@ -187,7 +228,27 @@ private struct TopBar: View {
 
     @ViewBuilder private var recordButtons: some View {
         HStack(spacing: 6) {
+            Button {
+                state.countdownEnabled.toggle()
+            } label: {
+                Image(systemName: "timer")
+                    .foregroundStyle(state.countdownEnabled ? Color.accentColor : Color.primary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.bordered)
+            .tint(state.countdownEnabled ? .accentColor : nil)
+            .help(state.countdownEnabled
+                ? "3-second countdown before recording: on"
+                : "3-second countdown before recording: off")
+
             switch state.phase {
+            case _ where state.countdown != nil:
+                Button { state.cancelCountdown() } label: {
+                    Label("Cancel (\(state.countdown ?? 0))", systemImage: "xmark.circle")
+                        .monospacedDigit()
+                }
+                .buttonStyle(.borderedProminent).tint(.orange)
+                .help("Cancel the countdown (⌃⌥⌘R)")
             case .starting, .idle:
                 Button { state.record() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
@@ -205,7 +266,7 @@ private struct TopBar: View {
                     .disabled(!state.isCaptureReady || editor.exportProgress != nil)
             }
             Button { state.discardLast() } label: { Label("Discard last", systemImage: "trash") }
-                .disabled(!state.canDiscard || editor.exportProgress != nil)
+                .disabled(!state.canDiscard || state.countdown != nil || editor.exportProgress != nil)
                 .help("Discard the clip being recorded, or the last recorded take (⌘⇧D)")
         }
     }
@@ -521,7 +582,7 @@ private struct CaptureOptionsPopover: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else if !state.isCapturingDisplay {
-                Text("Display toggles apply when capturing a full display.")
+                Text("Display toggles apply when capturing a display or an area.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -70,16 +70,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     static func canToggleRecording(editor: Editor) -> Bool {
         let state = editor.state
-        return state.phase == .recording
-            || (state.phase == .paused && state.isCaptureReady && editor.exportProgress == nil)
+        return state.phase == .recording || state.countdown != nil
+            || (state.canResume && editor.exportProgress == nil)
             || (state.canRecord && editor.exportProgress == nil)
     }
 
     static func toggleRecording(editor: Editor) {
         let state = editor.state
-        if state.phase == .recording {
+        if state.countdown != nil {
+            state.cancelCountdown()
+        } else if state.phase == .recording {
             state.stop()
-        } else if state.phase == .paused && state.isCaptureReady && editor.exportProgress == nil {
+        } else if state.canResume && editor.exportProgress == nil {
             state.resume()
         } else if state.canRecord && editor.exportProgress == nil {
             state.record()
@@ -223,7 +225,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let isRecording = state.phase == .recording
 
         let recordItem = NSMenuItem(
-            title: isRecording ? "Stop Recording" : "Record",
+            title: state.countdown != nil ? "Cancel Countdown" : isRecording ? "Stop Recording" : "Record",
             action: #selector(handleRecordMenuItem),
             keyEquivalent: "r"
         )
@@ -241,6 +243,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         discardItem.target = self
         discardItem.isEnabled = Self.canDiscardLast(editor: editor)
         menu.addItem(discardItem)
+
+        let countdownItem = NSMenuItem(
+            title: "3-Second Countdown",
+            action: #selector(toggleCountdown),
+            keyEquivalent: ""
+        )
+        countdownItem.target = self
+        countdownItem.state = state.countdownEnabled ? .on : .off
+        menu.addItem(countdownItem)
 
         menu.addItem(.separator())
 
@@ -264,6 +275,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleRecordMenuItem() {
         Self.toggleRecording(editor: editor)
+    }
+
+    @objc private func toggleCountdown() {
+        editor.state.countdownEnabled.toggle()
     }
 
     @objc private func handleDiscardMenuItem() {
