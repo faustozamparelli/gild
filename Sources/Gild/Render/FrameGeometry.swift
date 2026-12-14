@@ -45,14 +45,14 @@ struct FrameGeometry: Hashable {
             screenRect = Self.fit(screen, in: inner)
             screenRadius = radius
             let d = (style.bubbleSize * canvas.height).rounded()
-            cameraRect = Self.cornerRect(size: CGSize(width: d, height: d), corner: style.bubbleCorner, canvas: canvas, margin: 36 * k)
+            cameraRect = Self.cornerRect(size: CGSize(width: d, height: d), corner: style.bubbleCorner, canvas: canvas, margin: style.cameraMargin * k)
             cameraRadius = d / 2
         case .screenWithCard:
             screenRect = Self.fit(screen, in: inner)
             screenRadius = radius
             let h = (style.bubbleSize * canvas.height).rounded()
             let w = (h * 16 / 9).rounded()
-            cameraRect = Self.cornerRect(size: CGSize(width: w, height: h), corner: style.bubbleCorner, canvas: canvas, margin: 36 * k)
+            cameraRect = Self.cornerRect(size: CGSize(width: w, height: h), corner: style.bubbleCorner, canvas: canvas, margin: style.cameraMargin * k)
             cameraRadius = 16 * k
         case .sideBySide:
             let (leftScreen, leftCamera) = Self.sideBySideRects(
@@ -90,7 +90,7 @@ struct FrameGeometry: Hashable {
                 w = maxWidth
                 h = (w / max(aspect, 0.1)).rounded()
             }
-            screenRect = Self.cornerRect(size: CGSize(width: w, height: h), corner: style.bubbleCorner, canvas: canvas, margin: 36 * k)
+            screenRect = Self.cornerRect(size: CGSize(width: w, height: h), corner: style.bubbleCorner, canvas: canvas, margin: style.cameraMargin * k)
             screenRadius = 16 * k
         }
     }

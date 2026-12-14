@@ -95,6 +95,8 @@ struct VideoStyle: Codable, Hashable {
     var bubbleCorner: BubbleCorner = .bottomRight
     /// Bubble diameter as a fraction of the canvas height.
     var bubbleSize: Double = 0.28
+    /// Distance of the camera bubble/card (or the screen PiP) from the canvas edges.
+    var cameraMargin: Double = 36
     var mirrorCamera: Bool = true
     /// Side by side and Split 50/50: camera on the left, screen on the right.
     var swapSides: Bool = false
@@ -104,6 +106,9 @@ struct VideoStyle: Codable, Hashable {
     var autoZoomBehavior: AutoZoomBehavior = .steady
     var microphoneVolume: Double = 1
     var systemVolume: Double = 1
+    /// Project-wide off switches; the volumes are kept for turning back on.
+    var microphoneMuted = false
+    var systemMuted = false
     /// Default playback speed applied to newly recorded clips.
     var defaultSpeed: Double = 1
     /// Corner watermark. Only turnable off once a €5 license key is activated.
@@ -125,6 +130,7 @@ struct VideoStyle: Codable, Hashable {
         shadow = (try? c.decodeIfPresent(Bool.self, forKey: .shadow)) ?? d.shadow
         bubbleCorner = (try? c.decodeIfPresent(BubbleCorner.self, forKey: .bubbleCorner)) ?? d.bubbleCorner
         bubbleSize = Self.clamped(try? c.decodeIfPresent(Double.self, forKey: .bubbleSize), default: d.bubbleSize, to: 0.1...0.6)
+        cameraMargin = Self.clamped(try? c.decodeIfPresent(Double.self, forKey: .cameraMargin), default: d.cameraMargin, to: 0...200)
         mirrorCamera = (try? c.decodeIfPresent(Bool.self, forKey: .mirrorCamera)) ?? d.mirrorCamera
         // Styles saved with the former "Face + screen" layout open swapped.
         let legacySwap = (try? c.decodeIfPresent(String.self, forKey: .layout)) == ClipLayout.legacySideBySideReversed
@@ -135,6 +141,8 @@ struct VideoStyle: Codable, Hashable {
         autoZoomBehavior = (try? c.decodeIfPresent(AutoZoomBehavior.self, forKey: .autoZoomBehavior)) ?? d.autoZoomBehavior
         microphoneVolume = Self.clamped(try? c.decodeIfPresent(Double.self, forKey: .microphoneVolume), default: d.microphoneVolume, to: 0...2)
         systemVolume = Self.clamped(try? c.decodeIfPresent(Double.self, forKey: .systemVolume), default: d.systemVolume, to: 0...2)
+        microphoneMuted = (try? c.decodeIfPresent(Bool.self, forKey: .microphoneMuted)) ?? false
+        systemMuted = (try? c.decodeIfPresent(Bool.self, forKey: .systemMuted)) ?? false
         defaultSpeed = Self.clamped(try? c.decodeIfPresent(Double.self, forKey: .defaultSpeed), default: d.defaultSpeed, to: 0.25...4.0)
         watermarkEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .watermarkEnabled)) ?? d.watermarkEnabled
         watermarkCorner = (try? c.decodeIfPresent(BubbleCorner.self, forKey: .watermarkCorner)) ?? d.watermarkCorner
@@ -144,6 +152,35 @@ struct VideoStyle: Codable, Hashable {
     private static func clamped(_ value: Double?, default fallback: Double, to range: ClosedRange<Double>) -> Double {
         guard let value, value.isFinite else { return fallback }
         return min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    /// The same style with every Look setting (layout, background, padding,
+    /// corners, shadow, camera size, position, padding, flip, swap) back to
+    /// Gild's defaults; audio, captions, speed and watermark are kept.
+    var withDefaultLook: VideoStyle {
+        let d = VideoStyle()
+        var s = self
+        s.layout = d.layout
+        s.background = d.background
+        s.backgroundImagePath = d.backgroundImagePath
+        s.padding = d.padding
+        s.cornerRadius = d.cornerRadius
+        s.shadow = d.shadow
+        s.bubbleCorner = d.bubbleCorner
+        s.bubbleSize = d.bubbleSize
+        s.cameraMargin = d.cameraMargin
+        s.mirrorCamera = d.mirrorCamera
+        s.swapSides = d.swapSides
+        return s
+    }
+
+    /// The style a new project starts from: the last one used, but with sound
+    /// on, so switching audio off in one project never mutes the next.
+    var forNewProject: VideoStyle {
+        var s = self
+        s.microphoneMuted = false
+        s.systemMuted = false
+        return s
     }
 
     /// UserDefaults key of `lastUsed` (JSON).

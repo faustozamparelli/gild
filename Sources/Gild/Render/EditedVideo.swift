@@ -172,6 +172,8 @@ struct EditedVideo {
     /// Segment indices `i` where `audioSegmentRanges[i]` flows continuously into `i + 1`
     /// (same file, contiguous source time, same speed — e.g. a layout-only split).
     var audioSeamlessBoundaries: Set<Int> = []
+    /// The clip each entry of `audioSegmentRanges` comes from (for per-clip mutes).
+    var audioSegmentClipIDs: [UUID] = []
 
     var duration: Double { composition.duration.seconds }
     var hasSpeedChanges: Bool { clips.contains { abs($0.speed - 1.0) > 0.001 } }
@@ -200,6 +202,7 @@ struct EditedVideo {
         var parts: [Part] = []
         var audioSegmentRanges: [CMTimeRange] = []
         var audioSeamlessBoundaries: Set<Int> = []
+        var audioSegmentClipIDs: [UUID] = []
         var lastSegmentMeta: (fileName: String, sourceEnd: Double, speed: Double)?
         // A track refers to its asset weakly: keep the assets alive while inserting.
         var assets: [String: AVURLAsset] = [:]
@@ -256,6 +259,7 @@ struct EditedVideo {
                     audioSeamlessBoundaries.insert(audioSegmentRanges.count - 1)
                 }
                 audioSegmentRanges.append(CMTimeRange(start: cursor, duration: length))
+                audioSegmentClipIDs.append(clip.id)
                 lastSegmentMeta = (clip.fileName, actualSourceEnd, clip.speed)
                 cursor = cursor + length
             }
@@ -289,7 +293,8 @@ struct EditedVideo {
                            systemTrack: tracks[.systemAudio].flatMap { copy.track(withTrackID: $0.trackID) },
                            microphoneTrack: tracks[.microphone].flatMap { copy.track(withTrackID: $0.trackID) },
                            audioSegmentRanges: audioSegmentRanges,
-                           audioSeamlessBoundaries: audioSeamlessBoundaries)
+                           audioSeamlessBoundaries: audioSeamlessBoundaries,
+                           audioSegmentClipIDs: audioSegmentClipIDs)
     }
 
     /// The clip's tracks by role, with the time range each covers. Track IDs
@@ -361,71 +366,68 @@ struct EditedVideo {
     func audioMix(style: VideoStyle) -> AVAudioMix {
         let mix = AVMutableAudioMix()
         let speedChanged = hasSpeedChanges
+        let clipsByID = Dictionary(clips.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         // Use Apple's time-domain algorithm for microphone speech (keeps natural
         // vocal tone/formants at 1.25x-2x without metallic coloration) and spectral
-        // for system audio/music.
-        let tracks: [(AVCompositionTrack?, Double, AVAudioTimePitchAlgorithm)] = [
-            (systemTrack, style.systemVolume, .spectral),
-            (microphoneTrack, style.microphoneVolume, .timeDomain),
+        // for system audio/music. A track's level is the project volume (0 when
+        // switched off for the project), and 0 in clips muted on their own.
+        let tracks: [(AVCompositionTrack?, Double, AVAudioTimePitchAlgorithm, (Clip) -> Bool)] = [
+            (systemTrack, style.systemMuted ? 0 : style.systemVolume, .spectral, { $0.systemAudioMuted }),
+            (microphoneTrack, style.microphoneMuted ? 0 : style.microphoneVolume, .timeDomain, { $0.microphoneMuted }),
         ]
-        mix.inputParameters = tracks.compactMap { track, volume, pitchAlgorithm in
+        mix.inputParameters = tracks.compactMap { track, volume, pitchAlgorithm, isMuted in
             guard let track else { return nil }
             let parameters = AVMutableAudioMixInputParameters(track: track)
             if speedChanged {
                 parameters.audioTimePitchAlgorithm = pitchAlgorithm
             }
-            let level = Float(volume)
-            parameters.setVolume(level, at: .zero)
-            if level > 0, !audioSegmentRanges.isEmpty {
-                if let first = audioSegmentRanges.first {
-                    let dur = first.duration.seconds
-                    if dur >= 0.009 {
-                        let fade = Self.time(min(0.015, dur / 3))
-                        parameters.setVolumeRamp(
-                            fromStartVolume: 0,
-                            toEndVolume: level,
-                            timeRange: CMTimeRange(start: first.start, duration: fade)
-                        )
+            let ranges = audioSegmentRanges
+            let levels: [Float] = ranges.indices.map { index in
+                let muted = index < audioSegmentClipIDs.count
+                    && (clipsByID[audioSegmentClipIDs[index]].map(isMuted) ?? false)
+                return muted ? 0 : Float(volume)
+            }
+            parameters.setVolume(levels.first ?? Float(volume), at: .zero)
+            guard levels.contains(where: { $0 > 0 }) else { return parameters }
+            // Short fades (≤15 ms) at every cut avoid clicks; a mute starts or
+            // ends at a clip boundary the same way.
+            if let first = ranges.first {
+                let dur = first.duration.seconds
+                if dur >= 0.009 {
+                    let fade = Self.time(min(0.015, dur / 3))
+                    parameters.setVolumeRamp(fromStartVolume: 0, toEndVolume: levels[0],
+                                             timeRange: CMTimeRange(start: first.start, duration: fade))
+                }
+            }
+            if ranges.count > 1 {
+                for index in 0..<(ranges.count - 1) {
+                    let level = levels[index]
+                    let nextLevel = levels[index + 1]
+                    guard !audioSeamlessBoundaries.contains(index) || level != nextLevel else { continue }
+                    let current = ranges[index]
+                    let next = ranges[index + 1]
+                    let currentDur = current.duration.seconds
+                    let nextDur = next.duration.seconds
+                    if currentDur >= 0.009 {
+                        let fadeOut = Self.time(min(0.015, currentDur / 3))
+                        parameters.setVolumeRamp(fromStartVolume: level, toEndVolume: 0,
+                                                 timeRange: CMTimeRange(start: current.end - fadeOut, duration: fadeOut))
+                    }
+                    if nextDur >= 0.009 {
+                        let fadeIn = Self.time(min(0.015, nextDur / 3))
+                        parameters.setVolumeRamp(fromStartVolume: 0, toEndVolume: nextLevel,
+                                                 timeRange: CMTimeRange(start: next.start, duration: fadeIn))
+                    } else {
+                        parameters.setVolume(nextLevel, at: next.start)
                     }
                 }
-                if audioSegmentRanges.count > 1 {
-                    for index in 0..<(audioSegmentRanges.count - 1) {
-                        guard !audioSeamlessBoundaries.contains(index) else { continue }
-                        let current = audioSegmentRanges[index]
-                        let next = audioSegmentRanges[index + 1]
-                        let currentDur = current.duration.seconds
-                        let nextDur = next.duration.seconds
-                        let fadedOut = currentDur >= 0.009
-                        if fadedOut {
-                            let fadeOut = Self.time(min(0.015, currentDur / 3))
-                            parameters.setVolumeRamp(
-                                fromStartVolume: level,
-                                toEndVolume: 0,
-                                timeRange: CMTimeRange(start: current.end - fadeOut, duration: fadeOut)
-                            )
-                        }
-                        if nextDur >= 0.009 {
-                            let fadeIn = Self.time(min(0.015, nextDur / 3))
-                            parameters.setVolumeRamp(
-                                fromStartVolume: 0,
-                                toEndVolume: level,
-                                timeRange: CMTimeRange(start: next.start, duration: fadeIn)
-                            )
-                        } else if fadedOut {
-                            parameters.setVolume(level, at: next.start)
-                        }
-                    }
-                }
-                if let last = audioSegmentRanges.last {
-                    let dur = last.duration.seconds
-                    if dur >= 0.009 {
-                        let fade = Self.time(min(0.015, dur / 3))
-                        parameters.setVolumeRamp(
-                            fromStartVolume: level,
-                            toEndVolume: 0,
-                            timeRange: CMTimeRange(start: last.end - fade, duration: fade)
-                        )
-                    }
+            }
+            if let last = ranges.last, let lastLevel = levels.last {
+                let dur = last.duration.seconds
+                if dur >= 0.009 {
+                    let fade = Self.time(min(0.015, dur / 3))
+                    parameters.setVolumeRamp(fromStartVolume: lastLevel, toEndVolume: 0,
+                                             timeRange: CMTimeRange(start: last.end - fade, duration: fade))
                 }
             }
             return parameters

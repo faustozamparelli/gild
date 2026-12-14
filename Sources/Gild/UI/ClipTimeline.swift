@@ -242,8 +242,17 @@ private struct ClipTile: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             // Top-right badge pills for layout, auto-zoom, and speed overrides
-            if clip.speed != 1 || clip.layoutOverride != nil || autoZoomOverride != nil {
+            let audioMuted = (clip.microphoneMuted && clip.tracks.contains(.microphone))
+                || (clip.systemAudioMuted && clip.tracks.contains(.systemAudio))
+            if clip.speed != 1 || clip.layoutOverride != nil || autoZoomOverride != nil || audioMuted {
                 HStack(spacing: 3) {
+                    if audioMuted {
+                        Image(systemName: "speaker.slash.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
                     if let layout = clip.layoutOverride {
                         Image(systemName: layoutSymbol(for: layout))
                             .font(.system(size: 9, weight: .semibold))

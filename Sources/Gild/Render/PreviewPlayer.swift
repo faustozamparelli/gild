@@ -330,9 +330,13 @@ final class PreviewPlayer {
         var rhs = b
         lhs.microphoneVolume = 0
         lhs.systemVolume = 0
+        lhs.microphoneMuted = false
+        lhs.systemMuted = false
         lhs.defaultSpeed = 1
         rhs.microphoneVolume = 0
         rhs.systemVolume = 0
+        rhs.microphoneMuted = false
+        rhs.systemMuted = false
         rhs.defaultSpeed = 1
         return lhs == rhs
     }

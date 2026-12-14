@@ -34,10 +34,22 @@ struct GildApp: App {
         .commands {
             CommandGroup(after: .newItem) {
                 Button("New Project") {
-                    editor.state.createNewProject()
+                    if editor.state.createNewProject() != nil { editor.showsProjects = false }
                 }
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled((editor.state.phase != .idle && editor.state.phase != .paused) || editor.exportProgress != nil)
+
+                Button("Projects…") {
+                    editor.showsProjects = true
+                }
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled((editor.state.phase != .idle && editor.state.phase != .paused) || editor.exportProgress != nil)
+
+                Button("Save Project") {
+                    editor.saveProject()
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(editor.state.project == nil)
 
                 Button("Export MP4…") {
                     editor.export()

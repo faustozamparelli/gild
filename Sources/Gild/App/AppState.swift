@@ -44,7 +44,18 @@ final class AppState {
     /// The last area chosen with "Select area"; recorded when the screen
     /// choice is `CaptureArea.choiceID`.
     private(set) var captureArea: CaptureArea? = CaptureArea.load()
-    var project: Project?
+    var project: Project? {
+        didSet {
+            // Remembered so the next launch reopens the project you had open.
+            guard project?.id != oldValue?.id, !GlobalShortcuts.isSelfTestRun else { return }
+            if let id = project?.id {
+                UserDefaults.standard.set(id.uuidString, forKey: Self.lastProjectDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.lastProjectDefaultsKey)
+            }
+        }
+    }
+    private static let lastProjectDefaultsKey = "gild.lastProjectID"
     /// Wall-clock start of the clip being recorded (for the elapsed timer).
     var clipStartDate: Date?
     /// True while recording if the microphone has been quiet for over 5 s.
@@ -103,7 +114,10 @@ final class AppState {
         else if !microphone { permissionWarning = CaptureError.permission("microphone").localizedDescription }
         if let permissionWarning { message = permissionWarning }
 
-        if let recent = store.mostRecent() {
+        let lastOpen = UserDefaults.standard.string(forKey: Self.lastProjectDefaultsKey)
+            .flatMap(UUID.init(uuidString:))
+            .flatMap { try? store.load(id: $0) }
+        if let recent = lastOpen ?? store.mostRecent() {
             project = await store.recover(recent)
         }
         await refreshSources()
@@ -290,7 +304,7 @@ final class AppState {
         if project == nil {
             do {
                 var created = try store.create(name: Self.newProjectName())
-                created.style = VideoStyle.lastUsed
+                created.style = VideoStyle.lastUsed.forNewProject.forNewProject
                 project = created
             } catch {
                 message = "Cannot create project: \(error.localizedDescription)"
@@ -482,11 +496,11 @@ final class AppState {
     /// Projects popover and File → New Project menu item).
     @discardableResult
     func createNewProject(name: String? = nil) -> Project? {
-        guard phase == .idle || phase == .paused else { return nil }
+        guard phase == .idle || phase == .paused, !isExporting else { return nil }
         if phase == .paused { phase = .idle }
         do {
             var created = try store.create(name: name ?? Self.newProjectName())
-            created.style = VideoStyle.lastUsed
+            created.style = VideoStyle.lastUsed.forNewProject
             try store.save(created)
             project = created
             onProjectSaved?()
@@ -523,7 +537,7 @@ final class AppState {
 
     /// Lets the user choose a new folder where Gild stores projects.
     func chooseProjectsFolder() {
-        guard phase == .idle || phase == .paused, finishingCount == 0 else { return }
+        guard phase == .idle || phase == .paused, finishingCount == 0, !isExporting else { return }
         let panel = NSOpenPanel()
         panel.title = "Choose Projects Folder"
         panel.prompt = "Use Folder"
@@ -546,7 +560,7 @@ final class AppState {
 
     /// Resets project storage back to the default Application Support location.
     func resetProjectsFolder() {
-        guard phase == .idle || phase == .paused, finishingCount == 0 else { return }
+        guard phase == .idle || phase == .paused, finishingCount == 0, !isExporting else { return }
         if phase == .paused { phase = .idle }
         onWillChangeStore?()
         ProjectStore.customRoot = nil
@@ -624,15 +638,18 @@ final class AppState {
         }
     }
 
-    /// Deletes a saved project by id; if it was open, switches to the next
-    /// remaining project (or clears `project` when none remain).
-    func deleteProject(id: UUID) throws {
-        guard phase == .idle || phase == .paused, finishingCount == 0, !isExporting else { return }
+    /// Deletes a saved project by id. If it was open, `openNext` switches to
+    /// the most recent remaining project; otherwise none stays open. Throws
+    /// while recording, exporting or finishing a clip.
+    func deleteProject(id: UUID, openNext: Bool = true) throws {
+        guard phase == .idle || phase == .paused, finishingCount == 0, !isExporting else {
+            throw CaptureError.writer("stop recording and wait for the export or the last clip to finish first")
+        }
         if phase == .paused { phase = .idle }
         var fallback: Project?
         if let current = project, current.id == id {
             try store.delete(current)
-            fallback = store.mostRecent()
+            fallback = openNext ? store.mostRecent() : nil
             project = fallback
         } else if let target = try? store.load(id: id) {
             try store.delete(target)
