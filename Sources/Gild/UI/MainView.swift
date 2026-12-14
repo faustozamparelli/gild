@@ -109,7 +109,7 @@ private struct TopBar: View {
             }
             .buttonStyle(.bordered)
             .disabled(projectsLocked)
-            .help(state.project.map { "Projects — \($0.name)" } ?? "Projects")
+            .help(state.project.map { "Projects — \($0.name) (⌘N: new project)" } ?? "Projects (⌘N: new project)")
             .popover(isPresented: $showsProjects, arrowEdge: .bottom) {
                 ProjectsPopover(state: state, theme: theme, isPresented: $showsProjects)
             }
@@ -130,19 +130,8 @@ private struct TopBar: View {
                 }
                 .frame(maxWidth: 165)
                 .disabled(locked)
-                .help("Screen or window to record")
+                .help("Screen, window or area to record (⌃⌥⌘A from any app: drag an area and record it)")
 
-                Button {
-                    state.selectCaptureArea()
-                } label: {
-                    Image(systemName: "rectangle.dashed")
-                        .foregroundStyle(state.isCapturingArea ? Color.accentColor : Color.primary)
-                        .frame(width: 24, height: 22)
-                }
-                .buttonStyle(.bordered)
-                .tint(state.isCapturingArea ? .accentColor : nil)
-                .disabled(locked)
-                .help("Select an area of the screen to record")
 
                 let customized = state.isCapturingDisplay
                     ? state.captureOptions.hasCustomVisibility
@@ -238,7 +227,7 @@ private struct TopBar: View {
             .buttonStyle(.bordered)
             .tint(state.countdownEnabled ? .accentColor : nil)
             .help(state.countdownEnabled
-                ? "3-second countdown before recording: on"
+                ? "3-second countdown before recording: on (cancel with ⌃⌥⌘R)"
                 : "3-second countdown before recording: off")
 
             switch state.phase {
@@ -253,6 +242,7 @@ private struct TopBar: View {
                 Button { state.record() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
                     .disabled(!state.canRecord || editor.exportProgress != nil)
+                    .help("Record (⌘⇧R, or ⌃⌥⌘R from any app)")
             case .recording:
                 Button { state.stop() } label: {
                     Label("Stop", systemImage: "stop.fill")
@@ -260,14 +250,16 @@ private struct TopBar: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.yellow)
+                .help("Stop recording (⌘⇧R, or ⌃⌥⌘R from any app)")
             case .paused:
                 Button { state.resume() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
                     .disabled(!state.isCaptureReady || editor.exportProgress != nil)
+                    .help("Record the next clip (⌘⇧R, or ⌃⌥⌘R from any app)")
             }
             Button { state.discardLast() } label: { Label("Discard last", systemImage: "trash") }
                 .disabled(!state.canDiscard || state.countdown != nil || editor.exportProgress != nil)
-                .help("Discard the clip being recorded, or the last recorded take (⌘⇧D)")
+                .help("Discard the clip being recorded, or the last recorded take (⌘⇧D, or ⌃⌥⌘D from any app while recording)")
         }
     }
 
@@ -286,8 +278,8 @@ private struct TopBar: View {
             .buttonStyle(.borderedProminent)
             .disabled(!editor.canExport)
             .help(editor.keepClipsAfterExport
-                ? "Save the finished video as MP4"
-                : "Save the finished video as MP4; the recorded clips are then deleted")
+                ? "Save the finished video as MP4 (⌘E)"
+                : "Save the finished video as MP4; the recorded clips are then deleted (⌘E)")
 
             if editor.exportProgress != nil {
                 Button("Cancel") {
@@ -303,7 +295,7 @@ private struct TopBar: View {
         Button {
             showsShortcuts.toggle()
         } label: {
-            Image(systemName: "questionmark.circle")
+            Image(systemName: "keyboard")
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
                 .frame(width: 24, height: 24)
@@ -633,6 +625,7 @@ private struct ShortcutsPopover: View {
         ("⌘⇧D", "Discard last"),
         ("⌃⌥⌘R", "Record / Stop (global)"),
         ("⌃⌥⌘D", "Discard take (global)"),
+        ("⌃⌥⌘A", "Record an area (global)"),
     ]
 
     var body: some View {

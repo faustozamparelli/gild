@@ -139,20 +139,25 @@ final class AppState {
     }
     var isCapturingArea: Bool { selectedScreenID == CaptureArea.choiceID }
 
-    /// Lets the user drag a rectangle over a screen, then records that area.
-    func selectCaptureArea() {
-        guard phase == .idle || phase == .paused, countdown == nil else { return }
+    /// `⌃⌥⌘A` from any app: the user drags a rectangle over a screen (the app
+    /// to record stays in front), then that area is recorded at once, after
+    /// the countdown if it is on. The area stays the screen choice, so the next
+    /// `⌃⌥⌘R` records it again.
+    func selectAreaAndRecord() {
+        guard phase == .idle || phase == .paused, countdown == nil, !isExporting else { return }
         AreaSelector.shared.begin { [weak self] area in
             // A recording, countdown or export may have started (by hotkey)
             // while the overlay was up: keep the sources it is using.
             guard let self, let area, self.phase == .idle || self.phase == .paused,
                   self.countdown == nil, !self.isExporting else { return }
-            captureArea = area
+            self.captureArea = area
             area.save()
             Task {
+                if !self.mode.capturesScreen { self.mode = .screen }
                 await self.refreshSources()
                 self.selectedScreenID = CaptureArea.choiceID
                 await self.applySources()
+                if self.phase == .paused { self.resume() } else { self.record() }
             }
         }
     }

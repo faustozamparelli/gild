@@ -740,6 +740,8 @@ final class Editor {
             && state.countdown == nil && state.importingCount == 0 && !(project?.editedClips.isEmpty ?? true)
     }
 
+    private static let lastExportFolderKey = "gild.lastExportFolder"
+
     /// Asks where to save, exports, and deletes the project's clips only if
     /// the user opted out of `keepClipsAfterExport`.
     func export() {
@@ -748,9 +750,14 @@ final class Editor {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
         panel.nameFieldStringValue = "\(project.name).mp4"
-        panel.directoryURL = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
+        // The folder of the last export, else Movies.
+        let lastFolder = UserDefaults.standard.string(forKey: Self.lastExportFolderKey)
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        panel.directoryURL = lastFolder ?? FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        UserDefaults.standard.set(url.deletingLastPathComponent().path, forKey: Self.lastExportFolderKey)
         let deleteAfter = !keepClipsAfterExport
         exportTask?.cancel()
         let taskID = UUID()

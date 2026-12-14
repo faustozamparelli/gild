@@ -79,16 +79,16 @@ struct GildApp: App {
 
             CommandMenu("Recording") {
                 Button("Record / Stop") {
-                    MenuBarController.toggleRecording(editor: editor)
+                    GlobalShortcuts.toggleRecording(editor: editor)
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!MenuBarController.canToggleRecording(editor: editor))
+                .disabled(!GlobalShortcuts.canToggleRecording(editor: editor))
 
                 Button("Discard Last") {
-                    MenuBarController.discardLast(editor: editor)
+                    GlobalShortcuts.discardLast(editor: editor)
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(!MenuBarController.canDiscardLast(editor: editor))
+                .disabled(!GlobalShortcuts.canDiscardLast(editor: editor))
             }
         }
     }
@@ -97,13 +97,13 @@ struct GildApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var editor: Editor?
-    var menuBar: MenuBarController?
+    var shortcuts: GlobalShortcuts?
     private var isTerminating = false
 
     func attach(editor: Editor) {
         self.editor = editor
-        if menuBar == nil {
-            menuBar = MenuBarController(editor: editor)
+        if shortcuts == nil {
+            shortcuts = GlobalShortcuts(editor: editor)
         }
     }
 
@@ -118,9 +118,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         editor?.flushPendingSave()
-        menuBar?.teardown()
+        shortcuts?.teardown()
 
-        guard !MenuBarController.isSelfTestRun, let editor else {
+        guard !GlobalShortcuts.isSelfTestRun, let editor else {
             return .terminateNow
         }
         guard !isTerminating else { return .terminateLater }

@@ -26,14 +26,14 @@ One borderless window handles recording, cutting, layouts, auto-zoom, on-device 
 
 ## Features
 
-- **One-window multi-take recording**: Record **Face**, **Face + Screen**, or **Screen** (a full display, a single window, or an **area** you drag out on screen) with camera, microphone, and system audio synced on one host clock. An optional **3-second countdown** (with a beep each second) gives you time to get ready. Every **Stop** drops the finished clip straight onto the timeline; **Discard last** removes bad takes immediately.
+- **One-window multi-take recording**: Record **Face**, **Face + Screen**, or **Screen** (a full display, a single window, or an **area** you drag out on screen with `⌃⌥⌘A` from the app you want to record) with camera, microphone, and system audio synced on one host clock. An optional **3-second countdown** (with a beep each second) gives you time to get ready. Every **Stop** drops the finished clip straight onto the timeline; **Discard last** removes bad takes immediately.
 - **Import outside videos**: Drop a video recorded with another app onto the window and it joins the end of the timeline as a screen clip (copied into the project without re-encoding), ready for cuts, layouts, transcripts and export.
 - **Clean display capture toggles**: Excludes Gild's own window by default, with toggles to show or hide/crop the **macOS menu bar (and MacBook notch strip)**, **Dock &amp; ⌘Tab switcher**, **Notifications**, **Control Center &amp; Spotlight**, and **mouse cursor**.
 - **Calm, click-driven Auto-Zoom &amp; pan**: Records lightweight cursor telemetry alongside screen clips (no Accessibility permission needed; never active in Face-only mode). Smoothly zooms onto clicks with **Subtle / Medium / Strong** depth and two motion modes — **Steady** (locks calmly onto clicks so waving your mouse while talking never shakes the screen) and **Follow** (deadzone panning with automatic pullback on rapid sweeps) — and can be toggled on or off **per clip** after recording.
 - **8 GPU-composited layouts &amp; studio look**: `Face`, `Face framed`, `Screen`, `Screen + face` (bubble), `Screen + card` (16:9 PiP), `Side by side` and `Split 50/50` (with a swap-sides switch), and `Face + screen PiP` — with 13 rich gradients, 3 clean solids, custom background photos, padding, rounded corners, directional studio drop shadows, persistent camera flip, customizable corner watermark (removable with a €5 one-time license), and a live 1080p preview that matches the exported MP4 frame for frame.
 - **On-device transcripts, reversible cuts &amp; background-matched captions**: Transcribes finished clips locally in the background using Parakeet TDT 0.6B v3 (via FluidAudio, English and Italian, no cloud uploads). The hideable transcript panel follows the currently playing clip and word, detects pauses and fillers for one-click cutting (with individual inline restore chips so any cut can be reversed in one click), supports inline word editing, and toggles **burned-in on-screen captions** whose active-word highlight automatically matches your background color (plus optional `.srt` sidecar export).
 - **Fast keyboard-first editing**: Trim the clip under the playhead even when nothing is selected, `Shift`-click ranges or `⌘`-click clips for batch speed/layout/auto-zoom edits, reorder clips by drag or `⌥←`/`⌥→`, adjust speed (`1×` to `1.75×`, speech pitch preserved, with optional default speed for future clips), and undo/redo non-destructively.
-- **Menu bar &amp; global hotkeys**: Record from any app via the menu bar item or global shortcuts that work while you're in any other app (`⌃⌥⌘R` to record/stop or cancel the countdown, `⌃⌥⌘D` to discard an active take).
+- **Global hotkeys**: Record from any app with shortcuts that work while you're in any other app: `⌃⌥⌘R` to record/stop (or cancel the countdown), `⌃⌥⌘D` to discard an active take, and `⌃⌥⌘A` to drag out an area of the screen and start recording it right away. Hover any button to see its shortcut.
 - **Hardware MP4 export**: Exports `1920×1080` 30 fps H.264 High or HEVC with AAC 48 kHz stereo audio, `faststart`, and optional `.srt` subtitles.
 
 ## Install
@@ -94,6 +94,7 @@ Gild is opinionated so it stays fast, readable, and easy to use:
 | `⌘E` | Export MP4 |
 | `⌘⇧R` | Record / Stop (in-app) |
 | `⌃⌥⌘R` / `⌃⌥⌘D` | Global Record / Stop &amp; Discard active take |
+| `⌃⌥⌘A` | Global: drag out a screen area and record it |
 
 ## Build and run
 

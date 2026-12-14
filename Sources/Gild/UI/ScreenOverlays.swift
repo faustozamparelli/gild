@@ -51,8 +51,9 @@ final class AreaSelector {
             panel.orderFrontRegardless()
             panels.append(panel)
         }
-        NSApp.activate()
-        // Keyboard focus on the screen under the mouse, so Esc works at once.
+        // The panels take keyboard focus without activating Gild, so the app
+        // being recorded stays in front. Focus goes to the screen under the
+        // mouse, so Esc works at once.
         let mouse = NSEvent.mouseLocation
         let key = panels.first { $0.frame.contains(mouse) } ?? panels.first
         key?.makeKey()
