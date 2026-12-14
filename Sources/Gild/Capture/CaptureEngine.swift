@@ -11,6 +11,9 @@ struct CaptureConfiguration {
     var captureOptions: ScreenCaptureOptions = ScreenCaptureOptions()
     /// Top points to crop from a display stream (e.g. macOS menu bar + notch strip).
     var topCrop: CGFloat = 0
+    /// Part of the display to record (display-local points, top-left origin),
+    /// for an area capture. Takes the place of `topCrop`.
+    var sourceRect: CGRect? = nil
     /// Global Quartz rect of the captured screen or window, for cursor tracking.
     var captureBounds: CGRect? = nil
 }
@@ -119,7 +122,10 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
             }
             let crop = min(max(0, configuration.topCrop), max(0, full.height - 100))
             let capturePoints: CGSize
-            if crop > 0 {
+            if let area = configuration.sourceRect {
+                config.sourceRect = area
+                capturePoints = area.size
+            } else if crop > 0 {
                 config.sourceRect = CGRect(x: 0, y: crop, width: full.width, height: full.height - crop)
                 capturePoints = CGSize(width: full.width, height: full.height - crop)
             } else {

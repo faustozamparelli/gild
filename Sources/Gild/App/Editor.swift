@@ -465,6 +465,20 @@ final class Editor {
         return nil
     }
 
+    /// Moves the playhead to the start of the previous or next clip (or the
+    /// start or end of the video), like ↑/↓ in most video editors.
+    func jumpToClipEdge(forward: Bool) {
+        let clips = project?.editedClips ?? []
+        var edges = [0.0]
+        for clip in clips { edges.append((edges.last ?? 0) + clip.editedDuration) }
+        let now = player.time
+        let target = forward
+            ? edges.first { $0 > now + 0.01 } ?? player.duration
+            : edges.last { $0 < now - 0.01 } ?? 0
+        player.pause()
+        player.seek(to: min(max(0, target), player.duration))
+    }
+
     /// Edited-video time where `clipID` starts.
     func startTime(of clipID: UUID) -> Double? {
         var start = 0.0
@@ -697,25 +711,19 @@ final class Editor {
                 player.seek(to: min(player.duration, player.time + 1.0 / 30.0))
             }
             return true
+        case 126, 125:  // up, down arrow: previous / next clip start
+            if showsProject { jumpToClipEdge(forward: code == 125) }
+            return true
         default:
             switch key {
             case "s":
                 splitAtPlayhead()
                 return true
-            case "q", "[":
+            case "[":
                 trimAtPlayhead(keepAfter: true)
                 return true
-            case "w", "]":
+            case "]":
                 trimAtPlayhead(keepAfter: false)
-                return true
-            case "j":
-                if showsProject { player.seek(to: max(0, player.time - 2.0)) }
-                return true
-            case "k":
-                if showsProject { player.pause() }
-                return true
-            case "l":
-                if showsProject { player.seek(to: min(player.duration, player.time + 2.0)) }
                 return true
             case "t":
                 toggleTranscript()
@@ -736,8 +744,11 @@ final class Editor {
     // MARK: Export
 
     var canExport: Bool {
-        (state.phase == .idle || state.phase == .paused) && exportProgress == nil && !(project?.editedClips.isEmpty ?? true)
+        (state.phase == .idle || state.phase == .paused) && exportProgress == nil
+            && state.countdown == nil && state.importingCount == 0 && !(project?.editedClips.isEmpty ?? true)
     }
+
+    private static let lastExportFolderKey = "gild.lastExportFolder"
 
     /// Asks where to save, exports, and deletes the project's clips only if
     /// the user opted out of `keepClipsAfterExport`.
@@ -747,9 +758,14 @@ final class Editor {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
         panel.nameFieldStringValue = "\(project.name).mp4"
-        panel.directoryURL = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
+        // The folder of the last export, else Movies.
+        let lastFolder = UserDefaults.standard.string(forKey: Self.lastExportFolderKey)
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        panel.directoryURL = lastFolder ?? FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        UserDefaults.standard.set(url.deletingLastPathComponent().path, forKey: Self.lastExportFolderKey)
         let deleteAfter = !keepClipsAfterExport
         exportTask?.cancel()
         let taskID = UUID()
@@ -784,7 +800,8 @@ final class Editor {
     /// project is then kept).
     @discardableResult
     func export(to url: URL, deleteProject: Bool = true) async -> Double? {
-        guard exportProgress == nil, state.phase == .idle || state.phase == .paused else { return nil }
+        guard exportProgress == nil, state.phase == .idle || state.phase == .paused,
+              state.countdown == nil, state.importingCount == 0 else { return nil }
         flushPendingSave()
         exportBanner = nil
         player.pause()

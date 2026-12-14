@@ -1,12 +1,14 @@
 import AppKit
 import AVFoundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The single window: recording controls on top, the preview in the middle,
 /// the timeline at the bottom and the inspector on the right.
 struct MainView: View {
     let editor: Editor
     @Environment(\.colorScheme) private var colorScheme
+    @ViewState private var isDropTargeted = false
 
     var body: some View {
         let theme = Theme(colorScheme: colorScheme)
@@ -29,6 +31,32 @@ struct MainView: View {
             }
         }
         .frame(minWidth: 1100, minHeight: 720)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                    .overlay {
+                        Label("Add to the timeline", systemImage: "film.stack")
+                            .font(.title3.weight(.semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .padding(4)
+                    .allowsHitTesting(false)
+            }
+        }
+        // Videos recorded elsewhere, dropped from Finder, go to the end of the timeline.
+        .dropDestination(for: URL.self) { urls, _ in
+            let videos = urls.filter { url in
+                url.isFileURL && (UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) ?? false)
+            }
+            guard !videos.isEmpty, editor.state.phase == .idle || editor.state.phase == .paused,
+                  editor.state.countdown == nil, editor.exportProgress == nil else { return false }
+            Task { await editor.state.importVideos(videos) }
+            return true
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
+        }
         .background(theme.canvas)
         .background(WindowChromeConfigurator(colorScheme: colorScheme))
         .ignoresSafeArea(.container, edges: .top)
@@ -69,7 +97,8 @@ private struct TopBar: View {
     }
 
     private var sources: some View {
-        let locked = state.phase == .recording || state.phase == .starting || editor.exportProgress != nil
+        let locked = state.phase == .recording || state.phase == .starting || state.countdown != nil
+            || editor.exportProgress != nil
         let projectsLocked = (state.phase != .idle && state.phase != .paused) || editor.exportProgress != nil
         return HStack(spacing: 8) {
             Button {
@@ -80,7 +109,7 @@ private struct TopBar: View {
             }
             .buttonStyle(.bordered)
             .disabled(projectsLocked)
-            .help(state.project.map { "Projects — \($0.name)" } ?? "Projects")
+            .help(state.project.map { "Projects — \($0.name) (⌘N: new project)" } ?? "Projects (⌘N: new project)")
             .popover(isPresented: $showsProjects, arrowEdge: .bottom) {
                 ProjectsPopover(state: state, theme: theme, isPresented: $showsProjects)
             }
@@ -101,7 +130,8 @@ private struct TopBar: View {
                 }
                 .frame(maxWidth: 165)
                 .disabled(locked)
-                .help("Screen or window to record")
+                .help("Screen, window or area to record (⌃⌥⌘A from any app: drag an area and record it)")
+
 
                 let customized = state.isCapturingDisplay
                     ? state.captureOptions.hasCustomVisibility
@@ -187,11 +217,32 @@ private struct TopBar: View {
 
     @ViewBuilder private var recordButtons: some View {
         HStack(spacing: 6) {
+            Button {
+                state.countdownEnabled.toggle()
+            } label: {
+                Image(systemName: "timer")
+                    .foregroundStyle(state.countdownEnabled ? Color.accentColor : Color.primary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.bordered)
+            .tint(state.countdownEnabled ? .accentColor : nil)
+            .help(state.countdownEnabled
+                ? "3-second countdown before recording: on (cancel with ⌃⌥⌘R)"
+                : "3-second countdown before recording: off")
+
             switch state.phase {
+            case _ where state.countdown != nil:
+                Button { state.cancelCountdown() } label: {
+                    Label("Cancel (\(state.countdown ?? 0))", systemImage: "xmark.circle")
+                        .monospacedDigit()
+                }
+                .buttonStyle(.borderedProminent).tint(.orange)
+                .help("Cancel the countdown (⌃⌥⌘R)")
             case .starting, .idle:
                 Button { state.record() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
                     .disabled(!state.canRecord || editor.exportProgress != nil)
+                    .help("Record (⌃⌥⌘R, from any app)")
             case .recording:
                 Button { state.stop() } label: {
                     Label("Stop", systemImage: "stop.fill")
@@ -199,14 +250,16 @@ private struct TopBar: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.yellow)
+                .help("Stop recording (⌃⌥⌘R, from any app)")
             case .paused:
                 Button { state.resume() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
                     .disabled(!state.isCaptureReady || editor.exportProgress != nil)
+                    .help("Record the next clip (⌃⌥⌘R, from any app)")
             }
             Button { state.discardLast() } label: { Label("Discard last", systemImage: "trash") }
-                .disabled(!state.canDiscard || editor.exportProgress != nil)
-                .help("Discard the clip being recorded, or the last recorded take (⌘⇧D)")
+                .disabled(!state.canDiscard || state.countdown != nil || editor.exportProgress != nil)
+                .help("Discard the clip being recorded, or the last recorded take (⌃⌥⌘D)")
         }
     }
 
@@ -225,8 +278,8 @@ private struct TopBar: View {
             .buttonStyle(.borderedProminent)
             .disabled(!editor.canExport)
             .help(editor.keepClipsAfterExport
-                ? "Save the finished video as MP4"
-                : "Save the finished video as MP4; the recorded clips are then deleted")
+                ? "Save the finished video as MP4 (⌘E)"
+                : "Save the finished video as MP4; the recorded clips are then deleted (⌘E)")
 
             if editor.exportProgress != nil {
                 Button("Cancel") {
@@ -242,7 +295,7 @@ private struct TopBar: View {
         Button {
             showsShortcuts.toggle()
         } label: {
-            Image(systemName: "questionmark.circle")
+            Image(systemName: "keyboard")
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
                 .frame(width: 24, height: 24)
@@ -521,7 +574,7 @@ private struct CaptureOptionsPopover: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else if !state.isCapturingDisplay {
-                Text("Display toggles apply when capturing a full display.")
+                Text("Display toggles apply when capturing a display or an area.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -547,56 +600,99 @@ private struct CaptureOptionsPopover: View {
 }
 
 private struct ShortcutsPopover: View {
-    private let rows: [(key: String, label: String)] = [
-        ("Space", "Play / Pause"),
-        ("S", "Split"),
-        ("Q / [", "Trim start"),
-        ("W / ]", "Trim end"),
-        ("← / →", "Step frame"),
-        ("Shift + ←/→", "Jump ±1s"),
-        ("J / K / L", "Jump ±2s / Pause"),
-        ("⌥ + ←/→", "Move clip"),
-        ("T", "Transcript"),
-        ("C", "Captions"),
-        ("V", "Video / Camera"),
-        ("Shift + Click", "Select range"),
-        ("⌘ + Click", "Toggle clip"),
-        ("⌘A", "Select all"),
-        ("Esc", "Clear selection"),
-        ("Delete", "Delete clips"),
-        ("⌘Z", "Undo"),
-        ("⌘⇧Z", "Redo"),
-        ("⌘N", "New project"),
-        ("⌘E", "Export MP4"),
-        ("⌘⇧R", "Record / Stop"),
-        ("⌘⇧D", "Discard last"),
-        ("⌃⌥⌘R", "Record / Stop (global)"),
-        ("⌃⌥⌘D", "Discard take (global)"),
+    private struct Group: Identifiable {
+        let title: String
+        let note: String?
+        let rows: [(key: String, label: String)]
+        var id: String { title }
+    }
+
+    private let left: [Group] = [
+        Group(title: "Recording", note: "Works from any app", rows: [
+            ("⌃⌥⌘R", "Record / Stop"),
+            ("⌃⌥⌘A", "Record an area"),
+            ("⌃⌥⌘D", "Discard take"),
+        ]),
+        Group(title: "Playback", note: nil, rows: [
+            ("Space", "Play / Pause"),
+            ("← / →", "One frame"),
+            ("⇧← / ⇧→", "One second"),
+            ("↑ / ↓", "Previous / next clip"),
+        ]),
+        Group(title: "Editing", note: nil, rows: [
+            ("S", "Split at playhead"),
+            ("[", "Trim start to playhead"),
+            ("]", "Trim end to playhead"),
+            ("⌥← / ⌥→", "Move clip"),
+            ("Delete", "Delete clips"),
+            ("⌘Z / ⌘⇧Z", "Undo / Redo"),
+        ]),
+    ]
+
+    private let right: [Group] = [
+        Group(title: "Selection", note: nil, rows: [
+            ("Click", "Select clip"),
+            ("⇧ Click", "Select range"),
+            ("⌘ Click", "Add / remove clip"),
+            ("⌘A", "Select all"),
+            ("Esc", "Clear selection"),
+        ]),
+        Group(title: "View", note: nil, rows: [
+            ("T", "Transcript"),
+            ("C", "Captions"),
+            ("V", "Video / Camera"),
+        ]),
+        Group(title: "Project", note: nil, rows: [
+            ("⌘N", "New project"),
+            ("⌘E", "Export MP4"),
+        ]),
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Keyboard Shortcuts")
                 .font(.headline)
-            VStack(spacing: 5) {
-                ForEach(rows, id: \.key) { row in
-                    HStack(spacing: 12) {
-                        Text(row.label)
-                            .font(.callout)
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text(row.key)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            HStack(alignment: .top, spacing: 24) {
+                column(left)
+                column(right)
+            }
+        }
+        .padding(16)
+        .frame(width: 540)
+    }
+
+    private func column(_ groups: [Group]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(groups) { group in
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(group.title.uppercased())
+                            .font(.system(size: 10, weight: .semibold))
+                            .tracking(0.6)
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        if let note = group.note {
+                            Text(note)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    ForEach(group.rows, id: \.key) { row in
+                        HStack(spacing: 12) {
+                            Text(row.label)
+                                .font(.callout)
+                            Spacer(minLength: 8)
+                            Text(row.key)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
                     }
                 }
             }
         }
-        .padding(14)
-        .frame(width: 260)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
@@ -801,14 +897,14 @@ private struct TransportBar: View {
                 transportIconButton(
                     title: "Trim Start",
                     systemImage: "arrow.right.to.line",
-                    help: "Trim start to playhead (Q)",
+                    help: "Trim start to playhead ([)",
                     disabled: !editor.canTrimAtPlayhead
                 ) { editor.trimAtPlayhead(keepAfter: true) }
 
                 transportIconButton(
                     title: "Trim End",
                     systemImage: "arrow.left.to.line",
-                    help: "Trim end to playhead (W)",
+                    help: "Trim end to playhead (])",
                     disabled: !editor.canTrimAtPlayhead
                 ) { editor.trimAtPlayhead(keepAfter: false) }
 

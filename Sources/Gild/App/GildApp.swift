@@ -78,17 +78,26 @@ struct GildApp: App {
             }
 
             CommandMenu("Recording") {
+                // The same keys as the global shortcuts, which handle them
+                // first; these items show the keys and are a fallback if
+                // another app already owns a global shortcut.
                 Button("Record / Stop") {
-                    MenuBarController.toggleRecording(editor: editor)
+                    GlobalShortcuts.toggleRecording(editor: editor)
                 }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!MenuBarController.canToggleRecording(editor: editor))
+                .keyboardShortcut("r", modifiers: [.command, .option, .control])
+                .disabled(!GlobalShortcuts.canToggleRecording(editor: editor))
+
+                Button("Record an Area…") {
+                    editor.state.selectAreaAndRecord()
+                }
+                .keyboardShortcut("a", modifiers: [.command, .option, .control])
+                .disabled(!editor.state.canRecord && !editor.state.canResume)
 
                 Button("Discard Last") {
-                    MenuBarController.discardLast(editor: editor)
+                    GlobalShortcuts.discardLast(editor: editor)
                 }
-                .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(!MenuBarController.canDiscardLast(editor: editor))
+                .keyboardShortcut("d", modifiers: [.command, .option, .control])
+                .disabled(!GlobalShortcuts.canDiscardLast(editor: editor))
             }
         }
     }
@@ -97,13 +106,13 @@ struct GildApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var editor: Editor?
-    var menuBar: MenuBarController?
+    var shortcuts: GlobalShortcuts?
     private var isTerminating = false
 
     func attach(editor: Editor) {
         self.editor = editor
-        if menuBar == nil {
-            menuBar = MenuBarController(editor: editor)
+        if shortcuts == nil {
+            shortcuts = GlobalShortcuts(editor: editor)
         }
     }
 
@@ -118,9 +127,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         editor?.flushPendingSave()
-        menuBar?.teardown()
+        shortcuts?.teardown()
 
-        guard !MenuBarController.isSelfTestRun, let editor else {
+        guard !GlobalShortcuts.isSelfTestRun, let editor else {
             return .terminateNow
         }
         guard !isTerminating else { return .terminateLater }

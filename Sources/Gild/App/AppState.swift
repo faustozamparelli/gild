@@ -18,7 +18,10 @@ final class AppState {
     private static let selectedMicrophoneDefaultsKey = "ciak.selectedMicrophoneID"
 
     var phase: Phase = .starting {
-        didSet { if phase != oldValue { setSilenceTimer(running: phase == .recording) } }
+        didSet {
+            if phase != oldValue { setSilenceTimer(running: phase == .recording) }
+            updateAreaFrame()
+        }
     }
     private(set) var isCaptureReady = false
     var mode: RecordingMode = .faceAndScreen
@@ -38,6 +41,9 @@ final class AppState {
         }
     }
     var captureOptions: ScreenCaptureOptions = ScreenCaptureOptions.load()
+    /// The last area chosen with "Select area"; recorded when the screen
+    /// choice is `CaptureArea.choiceID`.
+    private(set) var captureArea: CaptureArea? = CaptureArea.load()
     var project: Project?
     /// Wall-clock start of the clip being recorded (for the elapsed timer).
     var clipStartDate: Date?
@@ -50,6 +56,14 @@ final class AppState {
     @ObservationIgnored private var silenceTimer: Timer?
     @ObservationIgnored private var permissionWarning: String?
     var message: String?
+    /// Counts 3, 2, 1 down before a clip starts when `countdownEnabled`.
+    private(set) var countdown: Int? {
+        didSet { updateAreaFrame() }
+    }
+    var countdownEnabled = UserDefaults.standard.bool(forKey: "gild.countdownEnabled") {
+        didSet { UserDefaults.standard.set(countdownEnabled, forKey: "gild.countdownEnabled") }
+    }
+    @ObservationIgnored private var countdownTask: Task<Void, Never>?
 
     @ObservationIgnored let engine = CaptureEngine()
     var store = ProjectStore()
@@ -100,7 +114,7 @@ final class AppState {
         do {
             let content = try await CaptureSources.shareableContent()
             self.content = content
-            screenChoices = CaptureSources.screenChoices(in: content)
+            screenChoices = CaptureSources.screenChoices(in: content, area: captureArea)
             if selectedScreenID == nil || !screenChoices.contains(where: { $0.id == selectedScreenID }) {
                 selectedScreenID = screenChoices.first?.id
             }
@@ -119,7 +133,34 @@ final class AppState {
         }
     }
 
-    var isCapturingDisplay: Bool { selectedScreenID?.hasPrefix("display-") ?? false }
+    /// A full display or an area of one (the display visibility toggles apply).
+    var isCapturingDisplay: Bool {
+        selectedScreenID?.hasPrefix("display-") ?? false || isCapturingArea
+    }
+    var isCapturingArea: Bool { selectedScreenID == CaptureArea.choiceID }
+
+    /// `⌃⌥⌘A` from any app: the user drags a rectangle over a screen (the app
+    /// to record stays in front), then that area is recorded at once, after
+    /// the countdown if it is on. The area stays the screen choice, so the next
+    /// `⌃⌥⌘R` records it again.
+    func selectAreaAndRecord() {
+        guard phase == .idle || phase == .paused, countdown == nil, !isExporting else { return }
+        AreaSelector.shared.begin { [weak self] area in
+            // A recording, countdown or export may have started (by hotkey)
+            // while the overlay was up: keep the sources it is using.
+            guard let self, let area, self.phase == .idle || self.phase == .paused,
+                  self.countdown == nil, !self.isExporting else { return }
+            self.captureArea = area
+            area.save()
+            Task {
+                if !self.mode.capturesScreen { self.mode = .screen }
+                await self.refreshSources()
+                self.selectedScreenID = CaptureArea.choiceID
+                await self.applySources()
+                if self.phase == .paused { self.resume() } else { self.record() }
+            }
+        }
+    }
 
     /// Updates screen-capture visibility options, persists them, and reapplies
     /// capture sources when not actively recording.
@@ -154,7 +195,7 @@ final class AppState {
         }
         guard phase != .recording else { return }
         guard let content, let id = selectedScreenID,
-              let filter = CaptureSources.filter(for: id, in: content, options: captureOptions) else {
+              let filter = CaptureSources.filter(for: id, in: content, options: captureOptions, area: captureArea) else {
             isCaptureReady = false
             appliedSources = []
             if wasStarting { phase = .idle }
@@ -164,7 +205,21 @@ final class AppState {
             return
         }
         let topCrop = CaptureSources.menuBarCrop(for: id, in: content, options: captureOptions)
-        let key = [mode.rawValue, selectedScreenID, selectedCameraID, selectedMicrophoneID, captureOptions.sourceKey, String(Int(topCrop))]
+        var areaRect: CGRect?
+        if id == CaptureArea.choiceID {
+            areaRect = captureArea.flatMap { area in
+                content.displays.first { $0.displayID == area.displayID }.flatMap { area.clamped(to: $0.frame.size) }
+            }
+            if areaRect == nil {
+                isCaptureReady = false
+                appliedSources = []
+                if wasStarting { phase = .idle }
+                message = "The selected area is no longer on a connected display. Select it again."
+                return
+            }
+        }
+        let key = [mode.rawValue, selectedScreenID, selectedCameraID, selectedMicrophoneID, captureOptions.sourceKey,
+                   String(Int(topCrop)), areaRect.map { "\($0)" }]
         guard key != appliedSources else {
             if wasStarting { phase = .idle }
             return
@@ -172,11 +227,13 @@ final class AppState {
         let camera = cameras.first { $0.uniqueID == selectedCameraID }
         let microphone = microphones.first { $0.uniqueID == selectedMicrophoneID } ?? CaptureSources.defaultMicrophone()
         do {
-            let captureBounds = CaptureSources.captureBounds(for: id, in: content, topCrop: topCrop)
+            let captureBounds = CaptureSources.captureBounds(for: id, in: content, topCrop: topCrop,
+                                                             areaRect: areaRect, areaDisplayID: captureArea?.displayID)
             try await engine.configure(CaptureConfiguration(mode: mode, filter: filter, camera: camera,
                                                             microphone: microphone,
                                                             captureOptions: captureOptions,
                                                             topCrop: topCrop,
+                                                            sourceRect: areaRect,
                                                             captureBounds: captureBounds))
             appliedSources = key
             if mode.capturesCamera && camera == nil {
@@ -217,11 +274,19 @@ final class AppState {
 
     // MARK: Recording
 
-    var canRecord: Bool { phase == .idle && isCaptureReady }
+    var canRecord: Bool { phase == .idle && isCaptureReady && countdown == nil && !isExporting }
+    var canResume: Bool { phase == .paused && isCaptureReady && countdown == nil && !isExporting }
     var canDiscard: Bool { phase == .recording || project.flatMap(Self.lastRecordedClip(in:)) != nil }
 
     func record() {
         guard canRecord else { return }
+        afterCountdown { [weak self] in
+            guard let self, self.canRecord else { return }
+            self.beginRecording()
+        }
+    }
+
+    private func beginRecording() {
         if project == nil {
             do {
                 var created = try store.create(name: Self.newProjectName())
@@ -242,11 +307,74 @@ final class AppState {
     }
 
     func resume() {
-        guard phase == .paused, isCaptureReady else { return }
-        startClip()
+        guard canResume else { return }
+        afterCountdown { [weak self] in
+            guard let self, self.canResume else { return }
+            self.startClip()
+        }
+    }
+
+    /// Runs `start` right away, or after a 3, 2, 1 countdown (a beep and a
+    /// big number on the recorded screen each second) when it is turned on.
+    private func afterCountdown(_ start: @escaping @MainActor () -> Void) {
+        guard countdownEnabled else { return start() }
+        let screen = countdownScreen()
+        countdownTask = Task { @MainActor [weak self] in
+            for n in stride(from: 3, through: 1, by: -1) {
+                guard let self, !Task.isCancelled else { return }
+                self.countdown = n
+                CountdownOverlay.shared.show(n, on: screen)
+                NSSound(named: "Tink")?.play()
+                try? await Task.sleep(for: .seconds(1))
+            }
+            guard let self, !Task.isCancelled else { return }
+            CountdownOverlay.shared.hide()
+            // Let the screen stream deliver a frame without the overlay, so the
+            // clip's first (held) frame never shows the "1".
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            self.countdown = nil
+            self.countdownTask = nil
+            start()
+        }
+    }
+
+    /// Marks the recorded area on screen while counting down and recording.
+    private func updateAreaFrame() {
+        let visible = mode.capturesScreen && isCapturingArea && (phase == .recording || countdown != nil)
+        guard visible, let area = captureArea,
+              let screen = NSScreen.screens.first(where: { $0.displayID == area.displayID }) else {
+            AreaFrameOverlay.shared.hide()
+            return
+        }
+        AreaFrameOverlay.shared.show(area.clamped(to: screen.frame.size) ?? area.rect, on: screen)
+    }
+
+    /// Stops a running countdown without recording.
+    func cancelCountdown() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        countdown = nil
+        CountdownOverlay.shared.hide()
+    }
+
+    /// The screen being recorded (the one with the area or display, else the
+    /// one with the key window), where the countdown is shown.
+    private func countdownScreen() -> NSScreen? {
+        var displayID: CGDirectDisplayID?
+        if mode.capturesScreen, let id = selectedScreenID {
+            if id == CaptureArea.choiceID {
+                displayID = captureArea?.displayID
+            } else if id.hasPrefix("display-") {
+                displayID = CGDirectDisplayID(id.dropFirst("display-".count))
+            }
+        }
+        if let displayID, let screen = NSScreen.screens.first(where: { $0.displayID == displayID }) { return screen }
+        return NSApp.keyWindow?.screen ?? NSScreen.main
     }
 
     func stop() {
+        cancelCountdown()
         guard phase == .recording || phase == .paused else { return }
         if phase == .recording { finishClip() }
         phase = .idle
@@ -288,6 +416,57 @@ final class AppState {
         }
         return project.clips.filter { !$0.isDeleted }.max { a, b in
             (number(a), a.createdAt) < (number(b), b.createdAt)
+        }
+    }
+
+    /// Videos still being copied in by `importVideos`.
+    private(set) var importingCount = 0
+
+    /// Adds videos recorded elsewhere (e.g. dropped on the window) to the end
+    /// of the timeline, as screen clips of the open project (a new one if none
+    /// is open). Not while recording, counting down or exporting.
+    func importVideos(_ urls: [URL]) async {
+        guard !urls.isEmpty, phase == .idle || phase == .paused, countdown == nil, !isExporting else { return }
+        if project == nil {
+            guard createNewProject() != nil else { return }
+        }
+        for url in urls {
+            guard let current = project else { return }
+            let projectID = current.id
+            let targetStore = store
+            var clip = Clip(fileName: String(format: "clip-%04d.mov", current.nextClipNumber), mode: .screen, tracks: [.screen])
+            clip.speed = current.style.defaultSpeed
+            // Reserve the number first, so a recording or another import
+            // started meanwhile never writes the same file name.
+            updateProject { $0.nextClipNumber += 1 }
+            let destination = targetStore.clipURL(clip, in: current)
+            importingCount += 1
+            message = "Importing \(url.lastPathComponent)…"
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            do {
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let result = try await ClipImporter.importMovie(from: url, to: destination)
+                importingCount -= 1
+                guard project?.id == projectID, store.root == targetStore.root else {
+                    try? FileManager.default.removeItem(at: destination)
+                    message = nil
+                    return
+                }
+                clip.tracks = result.tracks
+                clip.duration = result.duration
+                clip.status = .complete
+                let idle = phase == .idle
+                updateProject {
+                    $0.clips.append(clip)
+                    if idle { $0.status = .recorded }
+                }
+                message = nil
+            } catch {
+                importingCount -= 1
+                try? FileManager.default.removeItem(at: destination)
+                message = "Cannot import \(url.lastPathComponent): \(error.localizedDescription)"
+            }
         }
     }
 
@@ -547,6 +726,7 @@ final class AppState {
     /// still has a working writer: finish the clip like a normal stop so the
     /// footage is kept. A failed writer was already cancelled: drop its clip.
     private func handleEngineError(_ text: String) {
+        cancelCountdown()
         message = text
         appliedSources = []
         isCaptureReady = false
