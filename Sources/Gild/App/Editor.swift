@@ -465,6 +465,20 @@ final class Editor {
         return nil
     }
 
+    /// Moves the playhead to the start of the previous or next clip (or the
+    /// start or end of the video), like ↑/↓ in most video editors.
+    func jumpToClipEdge(forward: Bool) {
+        let clips = project?.editedClips ?? []
+        var edges = [0.0]
+        for clip in clips { edges.append((edges.last ?? 0) + clip.editedDuration) }
+        let now = player.time
+        let target = forward
+            ? edges.first { $0 > now + 0.01 } ?? player.duration
+            : edges.last { $0 < now - 0.01 } ?? 0
+        player.pause()
+        player.seek(to: min(max(0, target), player.duration))
+    }
+
     /// Edited-video time where `clipID` starts.
     func startTime(of clipID: UUID) -> Double? {
         var start = 0.0
@@ -697,25 +711,19 @@ final class Editor {
                 player.seek(to: min(player.duration, player.time + 1.0 / 30.0))
             }
             return true
+        case 126, 125:  // up, down arrow: previous / next clip start
+            if showsProject { jumpToClipEdge(forward: code == 125) }
+            return true
         default:
             switch key {
             case "s":
                 splitAtPlayhead()
                 return true
-            case "q", "[":
+            case "[":
                 trimAtPlayhead(keepAfter: true)
                 return true
-            case "w", "]":
+            case "]":
                 trimAtPlayhead(keepAfter: false)
-                return true
-            case "j":
-                if showsProject { player.seek(to: max(0, player.time - 2.0)) }
-                return true
-            case "k":
-                if showsProject { player.pause() }
-                return true
-            case "l":
-                if showsProject { player.seek(to: min(player.duration, player.time + 2.0)) }
                 return true
             case "t":
                 toggleTranscript()

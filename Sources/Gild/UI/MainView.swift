@@ -242,7 +242,7 @@ private struct TopBar: View {
                 Button { state.record() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
                     .disabled(!state.canRecord || editor.exportProgress != nil)
-                    .help("Record (⌘⇧R, or ⌃⌥⌘R from any app)")
+                    .help("Record (⌃⌥⌘R, from any app)")
             case .recording:
                 Button { state.stop() } label: {
                     Label("Stop", systemImage: "stop.fill")
@@ -250,16 +250,16 @@ private struct TopBar: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.yellow)
-                .help("Stop recording (⌘⇧R, or ⌃⌥⌘R from any app)")
+                .help("Stop recording (⌃⌥⌘R, from any app)")
             case .paused:
                 Button { state.resume() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
                     .disabled(!state.isCaptureReady || editor.exportProgress != nil)
-                    .help("Record the next clip (⌘⇧R, or ⌃⌥⌘R from any app)")
+                    .help("Record the next clip (⌃⌥⌘R, from any app)")
             }
             Button { state.discardLast() } label: { Label("Discard last", systemImage: "trash") }
                 .disabled(!state.canDiscard || state.countdown != nil || editor.exportProgress != nil)
-                .help("Discard the clip being recorded, or the last recorded take (⌘⇧D, or ⌃⌥⌘D from any app while recording)")
+                .help("Discard the clip being recorded, or the last recorded take (⌃⌥⌘D)")
         }
     }
 
@@ -600,57 +600,99 @@ private struct CaptureOptionsPopover: View {
 }
 
 private struct ShortcutsPopover: View {
-    private let rows: [(key: String, label: String)] = [
-        ("Space", "Play / Pause"),
-        ("S", "Split"),
-        ("Q / [", "Trim start"),
-        ("W / ]", "Trim end"),
-        ("← / →", "Step frame"),
-        ("Shift + ←/→", "Jump ±1s"),
-        ("J / K / L", "Jump ±2s / Pause"),
-        ("⌥ + ←/→", "Move clip"),
-        ("T", "Transcript"),
-        ("C", "Captions"),
-        ("V", "Video / Camera"),
-        ("Shift + Click", "Select range"),
-        ("⌘ + Click", "Toggle clip"),
-        ("⌘A", "Select all"),
-        ("Esc", "Clear selection"),
-        ("Delete", "Delete clips"),
-        ("⌘Z", "Undo"),
-        ("⌘⇧Z", "Redo"),
-        ("⌘N", "New project"),
-        ("⌘E", "Export MP4"),
-        ("⌘⇧R", "Record / Stop"),
-        ("⌘⇧D", "Discard last"),
-        ("⌃⌥⌘R", "Record / Stop (global)"),
-        ("⌃⌥⌘D", "Discard take (global)"),
-        ("⌃⌥⌘A", "Record an area (global)"),
+    private struct Group: Identifiable {
+        let title: String
+        let note: String?
+        let rows: [(key: String, label: String)]
+        var id: String { title }
+    }
+
+    private let left: [Group] = [
+        Group(title: "Recording", note: "Works from any app", rows: [
+            ("⌃⌥⌘R", "Record / Stop"),
+            ("⌃⌥⌘A", "Record an area"),
+            ("⌃⌥⌘D", "Discard take"),
+        ]),
+        Group(title: "Playback", note: nil, rows: [
+            ("Space", "Play / Pause"),
+            ("← / →", "One frame"),
+            ("⇧← / ⇧→", "One second"),
+            ("↑ / ↓", "Previous / next clip"),
+        ]),
+        Group(title: "Editing", note: nil, rows: [
+            ("S", "Split at playhead"),
+            ("[", "Trim start to playhead"),
+            ("]", "Trim end to playhead"),
+            ("⌥← / ⌥→", "Move clip"),
+            ("Delete", "Delete clips"),
+            ("⌘Z / ⌘⇧Z", "Undo / Redo"),
+        ]),
+    ]
+
+    private let right: [Group] = [
+        Group(title: "Selection", note: nil, rows: [
+            ("Click", "Select clip"),
+            ("⇧ Click", "Select range"),
+            ("⌘ Click", "Add / remove clip"),
+            ("⌘A", "Select all"),
+            ("Esc", "Clear selection"),
+        ]),
+        Group(title: "View", note: nil, rows: [
+            ("T", "Transcript"),
+            ("C", "Captions"),
+            ("V", "Video / Camera"),
+        ]),
+        Group(title: "Project", note: nil, rows: [
+            ("⌘N", "New project"),
+            ("⌘E", "Export MP4"),
+        ]),
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Keyboard Shortcuts")
                 .font(.headline)
-            VStack(spacing: 5) {
-                ForEach(rows, id: \.key) { row in
-                    HStack(spacing: 12) {
-                        Text(row.label)
-                            .font(.callout)
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text(row.key)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            HStack(alignment: .top, spacing: 24) {
+                column(left)
+                column(right)
+            }
+        }
+        .padding(16)
+        .frame(width: 540)
+    }
+
+    private func column(_ groups: [Group]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(groups) { group in
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(group.title.uppercased())
+                            .font(.system(size: 10, weight: .semibold))
+                            .tracking(0.6)
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        if let note = group.note {
+                            Text(note)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    ForEach(group.rows, id: \.key) { row in
+                        HStack(spacing: 12) {
+                            Text(row.label)
+                                .font(.callout)
+                            Spacer(minLength: 8)
+                            Text(row.key)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
                     }
                 }
             }
         }
-        .padding(14)
-        .frame(width: 260)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
@@ -855,14 +897,14 @@ private struct TransportBar: View {
                 transportIconButton(
                     title: "Trim Start",
                     systemImage: "arrow.right.to.line",
-                    help: "Trim start to playhead (Q)",
+                    help: "Trim start to playhead ([)",
                     disabled: !editor.canTrimAtPlayhead
                 ) { editor.trimAtPlayhead(keepAfter: true) }
 
                 transportIconButton(
                     title: "Trim End",
                     systemImage: "arrow.left.to.line",
-                    help: "Trim end to playhead (W)",
+                    help: "Trim end to playhead (])",
                     disabled: !editor.canTrimAtPlayhead
                 ) { editor.trimAtPlayhead(keepAfter: false) }
 

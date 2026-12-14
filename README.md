@@ -32,7 +32,7 @@ One borderless window handles recording, cutting, layouts, auto-zoom, on-device 
 - **Calm, click-driven Auto-Zoom &amp; pan**: Records lightweight cursor telemetry alongside screen clips (no Accessibility permission needed; never active in Face-only mode). Smoothly zooms onto clicks with **Subtle / Medium / Strong** depth and two motion modes — **Steady** (locks calmly onto clicks so waving your mouse while talking never shakes the screen) and **Follow** (deadzone panning with automatic pullback on rapid sweeps) — and can be toggled on or off **per clip** after recording.
 - **8 GPU-composited layouts &amp; studio look**: `Face`, `Face framed`, `Screen`, `Screen + face` (bubble), `Screen + card` (16:9 PiP), `Side by side` and `Split 50/50` (with a swap-sides switch), and `Face + screen PiP` — with 13 rich gradients, 3 clean solids, custom background photos, padding, rounded corners, directional studio drop shadows, persistent camera flip, customizable corner watermark (removable with a €5 one-time license), and a live 1080p preview that matches the exported MP4 frame for frame.
 - **On-device transcripts, reversible cuts &amp; background-matched captions**: Transcribes finished clips locally in the background using Parakeet TDT 0.6B v3 (via FluidAudio, English and Italian, no cloud uploads). The hideable transcript panel follows the currently playing clip and word, detects pauses and fillers for one-click cutting (with individual inline restore chips so any cut can be reversed in one click), supports inline word editing, and toggles **burned-in on-screen captions** whose active-word highlight automatically matches your background color (plus optional `.srt` sidecar export).
-- **Fast keyboard-first editing**: Trim the clip under the playhead even when nothing is selected, `Shift`-click ranges or `⌘`-click clips for batch speed/layout/auto-zoom edits, reorder clips by drag or `⌥←`/`⌥→`, adjust speed (`1×` to `1.75×`, speech pitch preserved, with optional default speed for future clips), and undo/redo non-destructively.
+- **Fast keyboard-first editing**: Trim the clip under the playhead (`[` / `]`) even when nothing is selected, `Shift`-click ranges or `⌘`-click clips for batch speed/layout/auto-zoom edits, reorder clips by drag or `⌥←`/`⌥→`, adjust speed (`1×` to `1.75×`, speech pitch preserved, with optional default speed for future clips), and undo/redo non-destructively.
 - **Global hotkeys**: Record from any app with shortcuts that work while you're in any other app: `⌃⌥⌘R` to record/stop (or cancel the countdown), `⌃⌥⌘D` to discard an active take, and `⌃⌥⌘A` to drag out an area of the screen and start recording it right away. Hover any button to see its shortcut.
 - **Hardware MP4 export**: Exports `1920×1080` 30 fps H.264 High or HEVC with AAC 48 kHz stereo audio, `faststart`, and optional `.srt` subtitles.
 
@@ -74,27 +74,43 @@ Gild is opinionated so it stays fast, readable, and easy to use:
 
 ## Keyboard shortcuts
 
+Hover any button to see its shortcut; the keyboard icon in the top bar lists them all.
+
+**Recording** (works from any app, Gild included)
+
+| Key | Action |
+| --- | --- |
+| `⌃⌥⌘R` | Record / Stop (cancels the countdown while it runs) |
+| `⌃⌥⌘A` | Drag out a screen area and record it |
+| `⌃⌥⌘D` | Discard the take being recorded (with Gild in front, also the last take) |
+
+**Playback**
+
 | Key | Action |
 | --- | --- |
 | `Space` | Play / Pause |
+| `←` / `→` | One frame back / forward |
+| `⇧←` / `⇧→` | One second back / forward |
+| `↑` / `↓` | Previous / next clip |
+
+**Editing**
+
+| Key | Action |
+| --- | --- |
 | `S` | Split clip at playhead |
-| `Q` / `[` | Trim start of clip under playhead |
-| `W` / `]` | Trim end of clip under playhead |
-| `←` / `→` | Step 1 frame (`Shift` + `←`/`→` for ±1 s) |
-| `J` / `K` / `L` | Jump −2 s / Pause / Jump +2 s |
-| `T` | Show / hide transcript panel |
-| `C` | Toggle on-screen captions |
-| `V` | Switch edited video / live camera preview |
-| `Shift + Click` / `⌘ + Click` | Select clip range / toggle clip in selection |
-| `⌘A` / `Esc` | Select all clips / clear selection |
-| `⌥←` / `⌥→` | Reorder selected clip left / right |
+| `[` / `]` | Trim start / end of the clip under the playhead |
+| `⌥←` / `⌥→` | Move the selected clip left / right |
 | `Delete` | Delete selected clip(s) |
 | `⌘Z` / `⌘⇧Z` | Undo / Redo |
-| `⌘N` | New project |
-| `⌘E` | Export MP4 |
-| `⌘⇧R` | Record / Stop (in-app) |
-| `⌃⌥⌘R` / `⌃⌥⌘D` | Global Record / Stop &amp; Discard active take |
-| `⌃⌥⌘A` | Global: drag out a screen area and record it |
+
+**Selection, view and project**
+
+| Key | Action |
+| --- | --- |
+| `⇧ Click` / `⌘ Click` | Select a range of clips / add or remove a clip |
+| `⌘A` / `Esc` | Select all clips / clear selection |
+| `T` / `C` / `V` | Transcript panel / on-screen captions / edited video or live camera |
+| `⌘N` / `⌘E` | New project / Export MP4 |
 
 ## Build and run
 

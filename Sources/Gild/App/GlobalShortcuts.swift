@@ -1,9 +1,10 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// Global Carbon hotkeys that work from any app: `⌃⌥⌘R` Record/Stop (or
-/// cancel the countdown), `⌃⌥⌘D` Discard the active take, `⌃⌥⌘A` select an
-/// area of the screen and record it. Uses `RegisterEventHotKey`, which requires
+/// Global Carbon hotkeys that work from any app, Gild included: `⌃⌥⌘R`
+/// Record/Stop (or cancel the countdown), `⌃⌥⌘D` Discard the take (the last
+/// take too while Gild is in front), `⌃⌥⌘A` select an area of the screen and
+/// record it. Uses `RegisterEventHotKey`, which requires
 /// no Accessibility permission. Skipped entirely during `--selftest*` runs.
 @MainActor
 final class GlobalShortcuts: NSObject {
@@ -155,7 +156,9 @@ final class GlobalShortcuts: NSObject {
         case Self.recordHotKeyID:
             Self.toggleRecording(editor: editor)
         case Self.discardHotKeyID:
-            guard editor.state.phase == .recording else { return }
+            // From another app only the take being recorded is discarded;
+            // with Gild in front it also discards the last recorded take.
+            guard editor.state.phase == .recording || NSApp.isActive else { return }
             Self.discardLast(editor: editor)
         case Self.areaHotKeyID:
             guard editor.exportProgress == nil else { return }
