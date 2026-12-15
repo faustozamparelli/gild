@@ -1,8 +1,10 @@
 import AVFoundation
 
-/// Writes the edited video to an MP4 for YouTube: 1920x1080 at 30 fps,
+/// Writes the edited video to an MP4 for YouTube: 1920x1080 or 3840x2160 at 30 fps,
 /// H.264 (or HEVC), AAC audio, index at the front of the file (faststart).
 enum Exporter {
+    static let uhd = CGSize(width: 3840, height: 2160)
+
     /// Returns a non-fatal notice (e.g. the SRT could not be written), or nil.
     @discardableResult
     static func export(_ video: EditedVideo, project: Project, store: ProjectStore, to url: URL, hevc: Bool = false,
@@ -21,9 +23,15 @@ enum Exporter {
     /// Returns a non-fatal notice (e.g. the SRT could not be written), or nil.
     @discardableResult
     static func export(_ video: EditedVideo, style: VideoStyle, captions: [CaptionCue]? = nil, to url: URL, hevc: Bool = false,
-                       exportSRT: Bool = false,
+                       size: CGSize = EditedVideo.canvas, exportSRT: Bool = false,
                        progress: @escaping @MainActor (Double) -> Void) async throws -> String? {
-        let preset = hevc ? AVAssetExportPresetHEVC1920x1080 : AVAssetExportPreset1920x1080
+        let is4K = size == uhd
+        let preset = switch (hevc, is4K) {
+        case (true, true): AVAssetExportPresetHEVC3840x2160
+        case (true, false): AVAssetExportPresetHEVC1920x1080
+        case (false, true): AVAssetExportPreset3840x2160
+        case (false, false): AVAssetExportPreset1920x1080
+        }
         guard let session = AVAssetExportSession(asset: video.composition, presetName: preset) else {
             throw CaptureError.writer("cannot export with preset \(preset)")
         }
@@ -36,7 +44,8 @@ enum Exporter {
             let transcripts = CaptionBuilder.loadTranscripts(for: video.clips, projectFolder: video.folder.deletingLastPathComponent())
             burnInCues = CaptionBuilder.build(clips: video.clips, transcripts: transcripts)
         }
-        session.videoComposition = video.videoComposition(style: style, captions: burnInCues)
+        session.videoComposition = video.videoComposition(style: style, captions: burnInCues,
+                                                          renderSize: is4K ? uhd : EditedVideo.canvas)
         session.audioMix = video.audioMix(style: style)
         if video.hasSpeedChanges {
             session.audioTimePitchAlgorithm = .timeDomain

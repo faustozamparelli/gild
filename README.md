@@ -21,23 +21,25 @@ One borderless window handles recording, cutting, layouts, auto-zoom, on-device 
 ## Who it's for
 
 - **Indie developers & founders** recording product demos, changelogs, and launch videos.
-- **YouTube creators & educators** making coding tutorials, walkthroughs, and talking-head explainers who want to go from recording to a clean 1080p MP4 in minutes without opening a heavy NLE.
+- **YouTube creators & educators** making coding tutorials, walkthroughs, and talking-head explainers who want to go from recording to a clean 4K or 1080p MP4 in minutes without opening a heavy NLE.
 - **Anyone on macOS 15+** who wants a lightweight, offline-first alternative that feels native in pure white Light Mode and pure black Dark Mode.
 
 ## Features
 
 - **One-window multi-take recording**: Record **Face**, **Face + Screen**, or **Screen** (a full display, a single window, or an **area** you drag out on screen with `⌃⌥⌘A` from the app you want to record) with camera, microphone, and system audio synced on one host clock. An optional **3-second countdown** (with a beep each second) gives you time to get ready. Every **Stop** drops the finished clip straight onto the timeline; **Discard last** removes bad takes immediately.
 - **Projects that pick up where you left off**: Every change saves itself (`⌘S` saves on demand) and Gild reopens the project you had open. The **Projects** screen (`⌘O`, or the folder button) shows every project with a thumbnail, lets you open, rename or delete them, and sets the folder where all projects live. Exporting keeps the project; the export bar offers **Delete Project**, which removes its clips, transcripts and edits without leaving anything behind (the exported video stays).
+- **Text on the video**: `⌘T` (or **Add** in the Text panel) puts words over the video at the playhead: type them, pick a look (shadow, dark box or light box), size, length, and place them with the 3×3 grid or by dragging them in the preview. Each text belongs to its clip, so it moves with it, and a cut removes the text with the cut part. Texts fade in and out and appear the same in the preview and the export.
+- **Recording and export quality**: The screen is recorded at the display's full Retina resolution (up to 3840 px on the longest side), so auto-zoom enlarges real pixels instead of a downscaled copy; when it's shrunk into the frame, a Lanczos filter keeps small text from turning jagged. Export at **4K** (default) or 1080p.
 - **Per-clip layout**: Select clips and pick a layout in **Look** to change only those clips (say, Screen for one clip and Screen + face for the next, even if both recorded the camera); with nothing selected the grid sets the project's layout, and **Use project layout** puts selected clips back on it.
 - **Per-clip audio**: Select clips to turn their microphone or Mac audio off just for them (a muted clip shows a speaker badge); with nothing selected, the project's levels each have a slider and an on/off switch.
 - **Import outside videos**: Drop a video recorded with another app onto the window and it joins the end of the timeline as a screen clip (copied into the project without re-encoding), ready for cuts, layouts, transcripts and export.
 - **Clean display capture toggles**: Excludes Gild's own window by default, with toggles to show or hide/crop the **macOS menu bar (and MacBook notch strip)**, **Dock &amp; ⌘Tab switcher**, **Notifications**, **Control Center &amp; Spotlight**, and **mouse cursor**.
-- **Calm, click-driven Auto-Zoom &amp; pan**: Records lightweight cursor telemetry alongside screen clips (no Accessibility permission needed; never active in Face-only mode). Smoothly zooms onto clicks with **Subtle / Medium / Strong** depth and two motion modes — **Steady** (locks calmly onto clicks so waving your mouse while talking never shakes the screen) and **Follow** (deadzone panning with automatic pullback on rapid sweeps) — and can be toggled on or off **per clip** after recording.
+- **Calm, click-driven Auto-Zoom &amp; pan**: Records lightweight cursor telemetry alongside screen clips (no Accessibility permission needed; never active in Face-only mode). Smoothly zooms onto clicks with **Subtle / Medium / Strong** depth and two motion modes — **Steady** (locks calmly onto clicks so waving your mouse while talking never shakes the screen) and **Follow** (deadzone panning with automatic pullback on rapid sweeps) — on or off for the whole project in Look, or **per clip** (select it and pick On or Off; a clip that differs from the project shows a magnifier badge).
 - **8 GPU-composited layouts &amp; studio look**: `Face`, `Face framed`, `Screen`, `Screen + face` (bubble), `Screen + card` (16:9 PiP), `Side by side` and `Split 50/50` (with a swap-sides switch), and `Face + screen PiP` — with 13 rich gradients, 3 clean solids, custom background photos, padding, camera padding (how far the bubble or card sits from the edge), rounded corners, directional studio drop shadows, persistent camera flip, customizable corner watermark (removable with a €5 one-time license), a **Reset** button that puts the whole look back to the defaults, and a live 1080p preview that matches the exported MP4 frame for frame.
 - **On-device transcripts, reversible cuts &amp; background-matched captions**: Transcribes finished clips locally in the background using Parakeet TDT 0.6B v3 (via FluidAudio, English and Italian, no cloud uploads). The hideable transcript panel follows the currently playing clip and word, detects pauses and fillers for one-click cutting (with individual inline restore chips so any cut can be reversed in one click), supports inline word editing, and toggles **burned-in on-screen captions** whose active-word highlight automatically matches your background color (plus optional `.srt` sidecar export).
 - **Fast keyboard-first editing**: Trim the clip under the playhead (`[` / `]`) even when nothing is selected, `Shift`-click ranges or `⌘`-click clips for batch speed/layout/auto-zoom edits, reorder clips by drag or `⌥←`/`⌥→`, adjust speed (`1×` to `1.75×`, speech pitch preserved, with optional default speed for future clips), and undo/redo non-destructively.
 - **Global hotkeys**: Record from any app with shortcuts that work while you're in any other app: `⌃⌥⌘R` to record/stop (or cancel the countdown), `⌃⌥⌘D` to discard an active take, and `⌃⌥⌘A` to drag out an area of the screen and start recording it right away. Hover any button to see its shortcut.
-- **Hardware MP4 export**: Exports `1920×1080` 30 fps H.264 High or HEVC with AAC 48 kHz stereo audio, `faststart`, and optional `.srt` subtitles.
+- **Hardware MP4 export**: Exports `3840×2160` (4K) or `1920×1080` at 30 fps, H.264 High or HEVC with AAC 48 kHz stereo audio, `faststart`, and optional `.srt` subtitles.
 
 ## Install
 
@@ -115,6 +117,7 @@ Hover any button to see its shortcut; the keyboard icon in the top bar lists the
 | `T` / `C` / `V` | Transcript panel / on-screen captions / edited video or live camera |
 | `⌘N` / `⌘O` | New project / All projects |
 | `⌘S` / `⌘E` | Save project (it also saves itself) / Export MP4 |
+| `⌘T` | Add text at the playhead |
 
 ## Build and run
 

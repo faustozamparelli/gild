@@ -412,6 +412,7 @@ private struct ShortcutsPopover: View {
             ("⌘N", "New project"),
             ("⌘O", "All projects"),
             ("⌘S", "Save (also automatic)"),
+            ("⌘T", "Add text at playhead"),
             ("⌘E", "Export MP4"),
         ]),
     ]
@@ -510,6 +511,7 @@ private struct PreviewArea: View {
     let editor: Editor
     let theme: Theme
     @ViewState private var confirmsDelete = false
+    @ViewState private var lastTextDrag = Date.distantPast
 
     var body: some View {
         let state = editor.state
@@ -529,6 +531,34 @@ private struct PreviewArea: View {
             PlayerView(player: editor.player.player, isVisible: editor.showsProject)
                 .allowsHitTesting(editor.showsProject)
                 .transaction { $0.animation = nil }
+
+            // With a text selected, dragging puts its center under the pointer
+            // (only while that text is on screen; checked at drag time because
+            // the playhead time is not observed here).
+            if editor.showsProject, editor.canEdit, let id = editor.selectedTextID {
+                GeometryReader { geometry in
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 2).onChanged { drag in
+                            // At most ~30 updates a second: each one saves and redraws.
+                            let now = Date()
+                            guard now.timeIntervalSince(lastTextDrag) > 1.0 / 30,
+                                  editor.textShows(id, at: editor.player.time) else { return }
+                            lastTextDrag = now
+                            let x = min(1, max(0, drag.location.x / max(1, geometry.size.width)))
+                            let y = min(1, max(0, drag.location.y / max(1, geometry.size.height)))
+                            editor.updateText(id, continuous: true) { $0.x = x; $0.y = y }
+                        }.onEnded { drag in
+                            // The last spot, which the rate limit may have skipped.
+                            guard editor.textShows(id, at: editor.player.time) else { return }
+                            let x = min(1, max(0, drag.location.x / max(1, geometry.size.width)))
+                            let y = min(1, max(0, drag.location.y / max(1, geometry.size.height)))
+                            editor.updateText(id, continuous: true) { $0.x = x; $0.y = y }
+                            lastTextDrag = .distantPast
+                        })
+                }
+                .help("Drag to move the selected text while it shows")
+            }
 
             if state.phase == .recording {
                 Label("REC", systemImage: "circle.fill")
@@ -699,6 +729,13 @@ private struct TransportBar: View {
                     help: "Split the clip at the playhead (S)",
                     disabled: !editor.canEdit || !editor.showsProject
                 ) { editor.splitAtPlayhead() }
+
+                transportIconButton(
+                    title: "Add Text",
+                    systemImage: "textformat",
+                    help: "Add text over the video at the playhead (⌘T)",
+                    disabled: !editor.canEdit || !editor.showsProject
+                ) { editor.addText() }
 
                 transportIconButton(
                     title: "Delete",

@@ -153,6 +153,9 @@ struct Clip: Codable, Identifiable, Hashable {
     var microphoneMuted = false
     /// Silences this clip's Mac (system) audio track in the edited video.
     var systemAudioMuted = false
+    /// Text drawn over this clip. Timed in file time, so a split keeps each
+    /// text in the half where it plays, and cuts hide it with the cut part.
+    var texts: [ClipText] = []
 
     var hasScreen: Bool { tracks.contains(.screen) }
     var hasCamera: Bool { tracks.contains(.camera) }
@@ -283,6 +286,83 @@ extension Clip {
         speed = rawSpeed.isFinite ? min(max(rawSpeed, 0.25), 4.0) : 1
         microphoneMuted = (try? c.decodeIfPresent(Bool.self, forKey: .microphoneMuted)) ?? false
         systemAudioMuted = (try? c.decodeIfPresent(Bool.self, forKey: .systemAudioMuted)) ?? false
+        texts = (try? c.decodeIfPresent([ClipText].self, forKey: .texts)) ?? []
+    }
+}
+
+/// Words drawn over the video for a stretch of one clip.
+struct ClipText: Codable, Hashable, Identifiable {
+    enum Look: String, Codable, CaseIterable, Identifiable {
+        /// White letters with a soft shadow.
+        case shadow
+        /// White letters on a dark rounded box.
+        case box
+        /// Dark letters on a white rounded box.
+        case light
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .shadow: "Shadow"
+            case .box: "Dark box"
+            case .light: "Light box"
+            }
+        }
+    }
+
+    var id = UUID()
+    var text: String
+    /// File time (seconds into the clip's recording) where it appears and disappears.
+    var start: Double
+    var end: Double
+    /// Center of the text as fractions of the frame (0, 0 is the top left).
+    var x = 0.5
+    var y = 0.5
+    /// Letter size in pixels on a 1080-pixel-high frame.
+    var size = 72.0
+    var look = Look.shadow
+
+    static let sizeRange = 24.0...200.0
+
+    init(text: String, start: Double, end: Double) {
+        self.text = text
+        self.start = start
+        self.end = end
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
+        start = (try? c.decodeIfPresent(Double.self, forKey: .start)) ?? 0
+        end = max(start, (try? c.decodeIfPresent(Double.self, forKey: .end)) ?? start)
+        x = min(1, max(0, (try? c.decodeIfPresent(Double.self, forKey: .x)) ?? 0.5))
+        y = min(1, max(0, (try? c.decodeIfPresent(Double.self, forKey: .y)) ?? 0.5))
+        size = min(Self.sizeRange.upperBound, max(Self.sizeRange.lowerBound, (try? c.decodeIfPresent(Double.self, forKey: .size)) ?? 72))
+        look = (try? c.decodeIfPresent(Look.self, forKey: .look)) ?? .shadow
+    }
+}
+
+extension Clip {
+    /// Where each text shows in this entry, in edited seconds from its start
+    /// (one piece per kept part it overlaps; none if it was trimmed or cut away).
+    /// A piece fades in or out only where the text itself begins or ends, so
+    /// a cut or split inside a text doesn't make it blink.
+    func textPieces() -> [(text: ClipText, start: Double, end: Double, fadesIn: Bool, fadesOut: Bool)] {
+        guard !texts.isEmpty else { return [] }
+        var pieces: [(ClipText, Double, Double, Bool, Bool)] = []
+        var offset = 0.0
+        for range in keptRanges {
+            for text in texts {
+                let from = max(text.start, range.start), to = min(text.end, range.end)
+                if to - from > 0.01 {
+                    pieces.append((text, (offset + from - range.start) / speed, (offset + to - range.start) / speed,
+                                   from <= text.start + 0.001, to >= text.end - 0.001))
+                }
+            }
+            offset += range.duration
+        }
+        return pieces
     }
 }
 

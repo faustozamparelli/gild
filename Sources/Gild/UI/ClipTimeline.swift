@@ -101,6 +101,7 @@ struct ClipTimeline: View {
                             canEdit: editor.canEdit,
                             mirrorCamera: editor.style.mirrorCamera,
                             projectLayout: editor.style.layout,
+                            projectAutoZoom: editor.style.autoZoomEnabled,
                             theme: theme,
                             thumbnails: editor.thumbnails,
                             url: project.map { editor.state.store.clipURL(item.clip, in: $0) },
@@ -175,6 +176,7 @@ private struct ClipTile: View {
     let canEdit: Bool
     let mirrorCamera: Bool
     let projectLayout: ClipLayout
+    var projectAutoZoom = true
     let theme: Theme
     let thumbnails: Thumbnails
     let url: URL?
@@ -231,7 +233,9 @@ private struct ClipTile: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
 
-            let autoZoomOverride = clip.tracks.contains(.screen) ? clip.autoZoomOverride : nil
+            // Shown only when the clip differs from the project's auto-zoom setting.
+            let autoZoomOverride = clip.tracks.contains(.screen) && clip.autoZoomOverride != projectAutoZoom
+                ? clip.autoZoomOverride : nil
 
             // Top-left reorder grip shown on hover when tile is wide enough to avoid overlapping top-right pills
             let showReorderGrip = isHovered && canReorder && item.width >= 72
@@ -244,8 +248,16 @@ private struct ClipTile: View {
             // Top-right badge pills for layout, auto-zoom, and speed overrides
             let audioMuted = (clip.microphoneMuted && clip.tracks.contains(.microphone))
                 || (clip.systemAudioMuted && clip.tracks.contains(.systemAudio))
-            if clip.speed != 1 || clip.layoutOverride != nil || autoZoomOverride != nil || audioMuted {
+            let hasText = !clip.textPieces().isEmpty
+            if clip.speed != 1 || clip.layoutOverride != nil || autoZoomOverride != nil || audioMuted || hasText {
                 HStack(spacing: 3) {
+                    if hasText {
+                        Image(systemName: "textformat")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
                     if audioMuted {
                         Image(systemName: "speaker.slash.fill")
                             .font(.system(size: 9, weight: .semibold))

@@ -20,6 +20,11 @@ struct Inspector: View {
                             .disabled(editor.exportProgress != nil)
                         sectionDivider(theme)
                     }
+                    if editor.showsProject {
+                        TextSection(editor: editor, theme: theme)
+                            .disabled(editor.exportProgress != nil || !editor.canEdit)
+                        sectionDivider(theme)
+                    }
                     LookSection(editor: editor, theme: theme)
                         .disabled(editor.exportProgress != nil)
                     sectionDivider(theme)
@@ -213,30 +218,6 @@ private struct NewClipsSection: View {
     }
 }
 
-private struct AutoZoomPills: View {
-    let activeValue: Bool?
-    let isMixed: Bool
-    let theme: Theme
-    let onSelect: (Bool?) -> Void
-
-    private let options: [(title: String, value: Bool?)] = [
-        ("Default", nil),
-        ("On", true),
-        ("Off", false)
-    ]
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(options, id: \.title) { option in
-                let selected = !isMixed && activeValue == option.value
-                OptionPillButton(title: option.title, selected: selected, theme: theme) {
-                    onSelect(option.value)
-                }
-            }
-        }
-    }
-}
-
 // MARK: Clip section
 
 private struct ClipSection: View {
@@ -267,23 +248,6 @@ private struct ClipSection: View {
                 .foregroundStyle(.secondary)
         }
 
-        if clip.tracks.contains(.screen) {
-            InspectorRow(label: "Auto-zoom") {
-                Picker("Auto-zoom", selection: Binding(
-                    get: { clip.autoZoomOverride },
-                    set: { editor.setAutoZoom($0, for: clip.id) }
-                )) {
-                    Text("Default").tag(Bool?.none)
-                    Text("On").tag(Bool?.some(true))
-                    Text("Off").tag(Bool?.some(false))
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .frame(maxWidth: 165)
-            }
-            .help("Turn auto-zoom on or off for this clip")
-        }
 
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -322,30 +286,6 @@ private struct ClipSection: View {
             .foregroundStyle(Color.accentColor)
         }
 
-        let screenClips = clips.filter { $0.tracks.contains(.screen) }
-        if !screenClips.isEmpty {
-            let uniqueAutoZoom = Set(screenClips.map(\.autoZoomOverride))
-            let isMixed = uniqueAutoZoom.count > 1
-            let commonAutoZoom: Bool? = isMixed ? nil : (uniqueAutoZoom.first ?? nil)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Auto-zoom")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if isMixed {
-                        Text("Mixed")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                AutoZoomPills(activeValue: commonAutoZoom, isMixed: isMixed, theme: theme) { override in
-                    editor.setAutoZoom(override, for: Set(screenClips.map(\.id)))
-                }
-            }
-            .help("Turn auto-zoom on or off for selected clips")
-        }
 
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -370,6 +310,159 @@ private struct ClipSection: View {
                 .font(.system(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: Text section
+
+/// Words over the video: a list of the project's texts, and the selected
+/// one's wording, look, size, place and timing.
+private struct TextSection: View {
+    let editor: Editor
+    let theme: Theme
+
+    private static let spots: [(x: Double, y: Double)] = [
+        (0.2, 0.15), (0.5, 0.15), (0.8, 0.15),
+        (0.2, 0.5), (0.5, 0.5), (0.8, 0.5),
+        (0.2, 0.85), (0.5, 0.85), (0.8, 0.85),
+    ]
+
+    var body: some View {
+        let placed = editor.placedTexts
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeader("Text") {
+                Button {
+                    editor.addText()
+                } label: {
+                    Label("Add", systemImage: "plus")
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .help("Add text at the playhead (⌘T)")
+            }
+            if placed.isEmpty {
+                Text("Add words over the video at the playhead (⌘T). They stay with their clip when you trim or move it.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(placed) { item in
+                        let selected = editor.selectedTextID == item.id
+                        Button {
+                            if selected { editor.selectedTextID = nil } else { editor.selectText(item.id) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(formatTime(item.start))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                Text(item.text.text.isEmpty ? "Empty text" : item.text.text.replacingOccurrences(of: "\n", with: " "))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 0)
+                            }
+                            .font(.system(size: 12))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(selected ? Color.accentColor.opacity(theme.isDark ? 0.18 : 0.12) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(selected ? "Stop editing this text" : "Edit this text and jump to it")
+                    }
+                }
+            }
+            if let text = editor.selectedText {
+                details(text)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+    }
+
+    @ViewBuilder
+    private func details(_ text: ClipText) -> some View {
+        let id = text.id
+        let speed = editor.project?.clips.first { $0.texts.contains { $0.id == id } }?.speed ?? 1
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("Text", text: Binding(
+                get: { text.text },
+                set: { value in editor.updateText(id, continuous: true) { $0.text = value } }
+            ), axis: .vertical)
+            .lineLimit(1...4)
+            .textFieldStyle(.roundedBorder)
+
+            Picker("Look", selection: Binding(
+                get: { text.look },
+                set: { value in editor.updateText(id) { $0.look = value } }
+            )) {
+                ForEach(ClipText.Look.allCases) { Text($0.title).tag($0) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+
+            slider("Size", value: text.size, range: ClipText.sizeRange, readout: "\(Int(text.size)) px") { value in
+                editor.updateText(id, continuous: true) { $0.size = value.rounded() }
+            }
+
+            let duration = (text.end - text.start) / speed
+            slider("Duration", value: min(30, duration), range: 0.5...30, readout: String(format: "%.1f s", duration)) { value in
+                editor.updateText(id, continuous: true) { $0.end = $0.start + (value * 10).rounded() / 10 * speed }
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Place")
+                        .font(.system(size: 12))
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(22), spacing: 3), count: 3), spacing: 3) {
+                        ForEach(Self.spots.indices, id: \.self) { index in
+                            let spot = Self.spots[index]
+                            let selected = abs(text.x - spot.x) < 0.02 && abs(text.y - spot.y) < 0.02
+                            Button {
+                                editor.updateText(id) { $0.x = spot.x; $0.y = spot.y }
+                            } label: {
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill(selected ? Color.accentColor : theme.surface)
+                                    .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(theme.border))
+                                    .frame(width: 22, height: 14)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                Text("Or drag the text in the preview while it shows.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Button("Start at Playhead") { editor.moveTextToPlayhead(id) }
+                    .help("Move this text so it starts where the playhead is (on the same clip)")
+                Spacer()
+                Button("Delete", role: .destructive) { editor.deleteText(id) }
+                    .help("Remove this text (⌘Z brings it back)")
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func slider(_ title: String, value: Double, range: ClosedRange<Double>, readout: String,
+                        set: @escaping (Double) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(title).font(.system(size: 12))
+                Spacer()
+                Text(readout).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Slider(value: Binding(get: { value }, set: set), in: range)
+                .controlSize(.small)
         }
     }
 }
@@ -419,7 +512,7 @@ private struct LookSection: View {
             HStack(spacing: 6) {
                 Text(selectedClips.isEmpty
                      ? "Layout of the whole project"
-                     : selectedClips.count == 1 ? "Layout of the selected clip" : "Layout of the \(selectedClips.count) selected clips")
+                     : selectedClips.count == 1 ? "Layout of this clip" : "Layout of these \(selectedClips.count) clips")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -582,15 +675,32 @@ private struct LookSection: View {
                     }
                 }
                 if showsAutoZoomControls {
-                    InspectorRow(label: "Auto-zoom") {
-                        Toggle("Auto-zoom", isOn: editor.styleBinding(\.autoZoomEnabled))
+                    // Like the layout grid: the selected clips' setting when
+                    // clips are selected, else the project's.
+                    let zoomClips = selectedClips.filter(\.hasScreen)
+                    InspectorRow(label: zoomClips.isEmpty ? "Auto-zoom" : zoomClips.count == 1 ? "Auto-zoom — this clip" : "Auto-zoom — \(zoomClips.count) clips") {
+                        if zoomClips.isEmpty {
+                            Toggle("Auto-zoom", isOn: editor.styleBinding(\.autoZoomEnabled))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        } else {
+                            // On only when every selected clip zooms; switching sets them all.
+                            Toggle("Auto-zoom", isOn: Binding(
+                                get: { zoomClips.allSatisfy { editor.autoZoomIsOn($0) } },
+                                set: { editor.setAutoZoom(on: $0, for: Set(zoomClips.map(\.id))) }
+                            ))
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
+                        }
                     }
-                    .help("Automatically zoom and pan screen recordings around clicks")
+                    .help(zoomClips.isEmpty
+                          ? "Zoom in on clicks in screen recordings (select clips to change just them)"
+                          : "Zoom in on clicks in the selected clips only (Esc for the whole project)")
 
-                    if style.autoZoomEnabled {
+                    if style.autoZoomEnabled
+                        || editor.state.project?.clips.contains(where: { $0.autoZoomOverride == true }) == true {
                         InspectorRow(label: "Zoom") {
                             Picker("Zoom", selection: editor.styleBinding(\.autoZoomStrength)) {
                                 ForEach(AutoZoomStrength.allCases) { strength in
@@ -1112,6 +1222,20 @@ private struct ExportSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             SectionHeader("Export")
+            InspectorRow(label: "Size") {
+                Picker("Size", selection: Binding(
+                    get: { editor.exports4K },
+                    set: { editor.exports4K = $0 }
+                )) {
+                    Text("1080p").tag(false)
+                    Text("4K").tag(true)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .frame(maxWidth: 120)
+            }
+            .help("4K keeps screen text as sharp as it was recorded, and YouTube streams 4K uploads at a higher quality even to 1080p viewers. 1080p makes a smaller file.")
             InspectorRow(label: "HEVC (smaller file)") {
                 Toggle("HEVC (smaller file)", isOn: Binding(
                     get: { editor.exportsHEVC },

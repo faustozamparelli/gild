@@ -14,6 +14,10 @@ final class Editor {
     let thumbnails = Thumbnails()
 
     var selectedClipIDs: Set<UUID> = []
+    /// Key and time of the last edit, so a run of edits to one text (typing,
+    /// a drag, a slider) is one undo step.
+    @ObservationIgnored private var lastEditKey: String?
+    @ObservationIgnored private var lastEditTime = Date.distantPast
     var selectionAnchorID: UUID?
     var selectedClipID: UUID? {
         get {
@@ -32,6 +36,11 @@ final class Editor {
     /// Observed mirror of `VideoStyle.lastUsed` so style toggles update live before a project exists.
     private var defaultStyle: VideoStyle = VideoStyle.lastUsed
     var exportsHEVC = false
+    /// Export at 3840x2160 instead of 1920x1080 (sharper text; YouTube also
+    /// streams 4K uploads at a higher quality, even to 1080p viewers).
+    var exports4K: Bool = UserDefaults.standard.object(forKey: "gild.exports4K") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(exports4K, forKey: "gild.exports4K") }
+    }
     /// Shows the projects screen in place of the editor.
     var showsProjects = false
     /// Write a sibling `.srt` subtitle file alongside the exported MP4.
@@ -89,6 +98,7 @@ final class Editor {
         state.onTakeDiscarded = { [weak self] fileName in
             guard let self else { return }
             // Its file is gone, so neither undo nor redo may bring it back.
+            self.lastEditKey = nil
             let currentClips = (self.state.project?.clips ?? []).filter { $0.fileName != fileName }
             self.undoStack = self.pruneStack(self.undoStack, removing: fileName, currentClips: currentClips)
             self.redoStack = self.pruneStack(self.redoStack, removing: fileName, currentClips: currentClips)
@@ -164,6 +174,116 @@ final class Editor {
     func clearSelection() {
         selectedClipIDs.removeAll()
         selectionAnchorID = nil
+        selectedTextID = nil
+    }
+
+    // MARK: Texts
+
+    /// The text being edited in the inspector (and moved by dragging the preview).
+    var selectedTextID: UUID? {
+        didSet { if selectedTextID != oldValue { lastEditKey = nil } }
+    }
+
+    /// A project text with where it starts in the edited video.
+    struct PlacedClipText: Identifiable {
+        var text: ClipText
+        var clipID: UUID
+        var start: Double
+        var end: Double
+        var id: UUID { text.id }
+    }
+
+    /// Every text that shows in the edited video, in time order (a text
+    /// split across clip halves is listed once, at its first appearance).
+    var placedTexts: [PlacedClipText] {
+        var result: [PlacedClipText] = []
+        var seen = Set<UUID>()
+        var clipStart = 0.0
+        for clip in project?.editedClips ?? [] {
+            for piece in clip.textPieces() where seen.insert(piece.text.id).inserted {
+                result.append(PlacedClipText(text: piece.text, clipID: clip.id,
+                                             start: clipStart + piece.start, end: clipStart + piece.end))
+            }
+            clipStart += clip.editedDuration
+        }
+        return result.sorted { $0.start < $1.start }
+    }
+
+    var selectedText: ClipText? {
+        guard let id = selectedTextID else { return nil }
+        return project?.clips.lazy.flatMap(\.texts).first { $0.id == id }
+    }
+
+    /// Adds a 3-second text at the playhead, on the clip under it, and selects it.
+    func addText() {
+        guard canEdit, let (clip, offset) = clipAtPlayhead(), clip.editedDuration > 0.1 else { return }
+        let length = min(3, clip.editedDuration)
+        let startOffset = min(max(0, offset), clip.editedDuration - length)
+        let start = clip.sourceTime(atEditedOffset: startOffset)
+        let end = clip.sourceTime(atEditedOffset: startOffset + length)
+        var text = ClipText(text: "Text", start: start, end: end)
+        if let current = selectedText {  // the next text looks like the last one
+            text.size = current.size
+            text.look = current.look
+        }
+        edit { clips in
+            if let index = clips.firstIndex(where: { $0.id == clip.id }) { clips[index].texts.append(text) }
+        }
+        selectedTextID = text.id
+        player.seek(to: (player.time - offset) + startOffset + 0.01)
+    }
+
+    /// Changes a text everywhere it is stored (a split clip keeps a copy in
+    /// each half). With `continuous` (typing, a drag, a slider), a run of
+    /// changes is one undo step.
+    func updateText(_ id: UUID, continuous: Bool = false, _ change: (inout ClipText) -> Void) {
+        edit(coalescing: continuous ? "text-\(id)" : nil) { clips in
+            for c in clips.indices {
+                for t in clips[c].texts.indices where clips[c].texts[t].id == id {
+                    change(&clips[c].texts[t])
+                    clips[c].texts[t].end = max(clips[c].texts[t].end, clips[c].texts[t].start + 0.1)
+                }
+            }
+        }
+    }
+
+    func deleteText(_ id: UUID) {
+        edit { clips in
+            for c in clips.indices { clips[c].texts.removeAll { $0.id == id } }
+        }
+        if selectedTextID == id { selectedTextID = nil }
+    }
+
+    /// Moves a text so it starts at the playhead, keeping its length. The
+    /// playhead must be on the clip that holds the text.
+    func moveTextToPlayhead(_ id: UUID) {
+        guard let (clip, offset) = clipAtPlayhead(), let text = clip.texts.first(where: { $0.id == id }) else {
+            state.message = "Move the playhead onto the clip with this text first."
+            return
+        }
+        let start = clip.sourceTime(atEditedOffset: offset)
+        updateText(id) {
+            $0.end = start + (text.end - text.start)
+            $0.start = start
+        }
+    }
+
+    /// Whether the text shows in the frame at `time` (edited seconds).
+    func textShows(_ id: UUID, at time: Double) -> Bool {
+        var clipStart = 0.0
+        for clip in project?.editedClips ?? [] {
+            if clip.textPieces().contains(where: { $0.text.id == id && time >= clipStart + $0.start && time < clipStart + $0.end }) {
+                return true
+            }
+            clipStart += clip.editedDuration
+        }
+        return false
+    }
+
+    /// Selects a text and shows its first frame.
+    func selectText(_ id: UUID) {
+        selectedTextID = id
+        if let placed = placedTexts.first(where: { $0.id == id }) { player.seek(to: placed.start + 0.01) }
     }
 
     func selectAllClips() {
@@ -252,7 +372,8 @@ final class Editor {
         let editedClips = project.editedClips
         let key = CaptionCacheSignature(
             projectID: project.id,
-            editedClips: editedClips,
+            // Texts don't change captions: editing them must not rebuild these.
+            editedClips: editedClips.map { var clip = $0; clip.texts = []; return clip },
             transcriptRevision: TranscriptionService.shared.revision,
             captionsEnabled: true
         )
@@ -283,12 +404,24 @@ final class Editor {
         refreshPreview()
     }
 
-    /// Applies an edit to the clip list, with undo.
-    func edit(_ change: (inout [Clip]) -> Void) {
+    /// Applies an edit to the clip list, with undo. Edits with the same
+    /// `coalescing` key in a row (typing in one text) share one undo step.
+    func edit(coalescing key: String? = nil, _ change: (inout [Clip]) -> Void) {
         guard canEdit, let project = state.project else { return }
         var clips = project.clips
         change(&clips)
         guard clips != project.clips else { return }
+        // Merges only edits of the same run: same key, under 1.5 s apart.
+        let merges = key != nil && key == lastEditKey && !undoStack.isEmpty
+            && Date().timeIntervalSince(lastEditTime) < 1.5
+        lastEditKey = key
+        lastEditTime = Date()
+        if merges {
+            redoStack = []
+            canRedo = false
+            state.updateProject { $0.clips = clips }
+            return
+        }
         undoStack.append((project.clips, Date()))
         if undoStack.count > 100 { undoStack.removeFirst() }
         redoStack = []
@@ -357,6 +490,7 @@ final class Editor {
 
     func undo() {
         guard canEdit, let last = undoStack.popLast(), let project = state.project else { return }
+        lastEditKey = nil
         redoStack.append((project.clips, Date()))
         if redoStack.count > 100 { redoStack.removeFirst() }
         let restored = reconcileSnapshot(last, against: project)
@@ -367,6 +501,7 @@ final class Editor {
 
     func redo() {
         guard canEdit, let next = redoStack.popLast(), let project = state.project else { return }
+        lastEditKey = nil
         undoStack.append((project.clips, Date()))
         if undoStack.count > 100 { undoStack.removeFirst() }
         let restored = reconcileSnapshot(next, against: project)
@@ -561,6 +696,16 @@ final class Editor {
     func setLayout(_ layout: ClipLayout?, for id: UUID) {
         setLayout(layout, for: Set([id]))
     }
+
+    /// Turns auto-zoom on or off for clips `ids`. A clip that matches the
+    /// project's setting just follows it (so changing the project later
+    /// changes it too); only a clip that differs keeps its own setting.
+    func setAutoZoom(on: Bool, for ids: Set<UUID>) {
+        setAutoZoom(on == style.autoZoomEnabled ? nil : on, for: ids)
+    }
+
+    /// Whether auto-zoom runs on `clip` (its own setting, else the project's).
+    func autoZoomIsOn(_ clip: Clip) -> Bool { clip.autoZoomOverride ?? style.autoZoomEnabled }
 
     func setAutoZoom(_ override: Bool?, for ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
@@ -895,6 +1040,7 @@ final class Editor {
                 captions: resolvedCues,
                 to: url,
                 hevc: exportsHEVC,
+                size: exports4K ? Exporter.uhd : EditedVideo.canvas,
                 exportSRT: exportSRT
             ) { [weak self] progress in
                 if self?.exportProgress != nil, self?.exportGeneration == generation {
