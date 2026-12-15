@@ -218,29 +218,6 @@ private struct NewClipsSection: View {
     }
 }
 
-private struct AutoZoomPills: View {
-    let activeValue: Bool?
-    let isMixed: Bool
-    let theme: Theme
-    let onSelect: (Bool?) -> Void
-
-    private let options: [(title: String, value: Bool?)] = [
-        ("On", true),
-        ("Off", false)
-    ]
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(options, id: \.title) { option in
-                let selected = !isMixed && activeValue == option.value
-                OptionPillButton(title: option.title, selected: selected, theme: theme) {
-                    onSelect(option.value)
-                }
-            }
-        }
-    }
-}
-
 // MARK: Clip section
 
 private struct ClipSection: View {
@@ -271,22 +248,6 @@ private struct ClipSection: View {
                 .foregroundStyle(.secondary)
         }
 
-        if clip.tracks.contains(.screen) {
-            InspectorRow(label: "Auto-zoom") {
-                Picker("Auto-zoom", selection: Binding(
-                    get: { editor.autoZoomIsOn(clip) },
-                    set: { editor.setAutoZoom(on: $0, for: [clip.id]) }
-                )) {
-                    Text("On").tag(true)
-                    Text("Off").tag(false)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .frame(maxWidth: 110)
-            }
-            .help("Zoom in on clicks in this clip")
-        }
 
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -325,30 +286,6 @@ private struct ClipSection: View {
             .foregroundStyle(Color.accentColor)
         }
 
-        let screenClips = clips.filter { $0.tracks.contains(.screen) }
-        if !screenClips.isEmpty {
-            let uniqueAutoZoom = Set(screenClips.map { editor.autoZoomIsOn($0) })
-            let isMixed = uniqueAutoZoom.count > 1
-            let commonAutoZoom: Bool? = isMixed ? nil : uniqueAutoZoom.first
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Auto-zoom")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if isMixed {
-                        Text("Mixed")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                AutoZoomPills(activeValue: commonAutoZoom, isMixed: isMixed, theme: theme) { value in
-                    editor.setAutoZoom(on: value ?? true, for: Set(screenClips.map(\.id)))
-                }
-            }
-            .help("Zoom in on clicks in the selected clips")
-        }
 
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -575,7 +512,7 @@ private struct LookSection: View {
             HStack(spacing: 6) {
                 Text(selectedClips.isEmpty
                      ? "Layout of the whole project"
-                     : selectedClips.count == 1 ? "Layout of the selected clip" : "Layout of the \(selectedClips.count) selected clips")
+                     : selectedClips.count == 1 ? "Layout of this clip" : "Layout of these \(selectedClips.count) clips")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -738,13 +675,29 @@ private struct LookSection: View {
                     }
                 }
                 if showsAutoZoomControls {
-                    InspectorRow(label: "Auto-zoom") {
-                        Toggle("Auto-zoom", isOn: editor.styleBinding(\.autoZoomEnabled))
+                    // Like the layout grid: the selected clips' setting when
+                    // clips are selected, else the project's.
+                    let zoomClips = selectedClips.filter(\.hasScreen)
+                    InspectorRow(label: zoomClips.isEmpty ? "Auto-zoom" : zoomClips.count == 1 ? "Auto-zoom — this clip" : "Auto-zoom — \(zoomClips.count) clips") {
+                        if zoomClips.isEmpty {
+                            Toggle("Auto-zoom", isOn: editor.styleBinding(\.autoZoomEnabled))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        } else {
+                            // On only when every selected clip zooms; switching sets them all.
+                            Toggle("Auto-zoom", isOn: Binding(
+                                get: { zoomClips.allSatisfy { editor.autoZoomIsOn($0) } },
+                                set: { editor.setAutoZoom(on: $0, for: Set(zoomClips.map(\.id))) }
+                            ))
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
+                        }
                     }
-                    .help("Automatically zoom and pan screen recordings around clicks")
+                    .help(zoomClips.isEmpty
+                          ? "Zoom in on clicks in screen recordings (select clips to change just them)"
+                          : "Zoom in on clicks in the selected clips only (Esc for the whole project)")
 
                     if style.autoZoomEnabled
                         || editor.state.project?.clips.contains(where: { $0.autoZoomOverride == true }) == true {

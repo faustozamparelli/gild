@@ -731,6 +731,13 @@ private struct TransportBar: View {
                 ) { editor.splitAtPlayhead() }
 
                 transportIconButton(
+                    title: "Add Text",
+                    systemImage: "textformat",
+                    help: "Add text over the video at the playhead (⌘T)",
+                    disabled: !editor.canEdit || !editor.showsProject
+                ) { editor.addText() }
+
+                transportIconButton(
                     title: "Delete",
                     systemImage: "trash",
                     help: "Delete selected clips (Delete)",
