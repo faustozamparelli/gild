@@ -697,6 +697,16 @@ final class Editor {
         setLayout(layout, for: Set([id]))
     }
 
+    /// Turns auto-zoom on or off for clips `ids`. A clip that matches the
+    /// project's setting just follows it (so changing the project later
+    /// changes it too); only a clip that differs keeps its own setting.
+    func setAutoZoom(on: Bool, for ids: Set<UUID>) {
+        setAutoZoom(on == style.autoZoomEnabled ? nil : on, for: ids)
+    }
+
+    /// Whether auto-zoom runs on `clip` (its own setting, else the project's).
+    func autoZoomIsOn(_ clip: Clip) -> Bool { clip.autoZoomOverride ?? style.autoZoomEnabled }
+
     func setAutoZoom(_ override: Bool?, for ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         edit { clips in

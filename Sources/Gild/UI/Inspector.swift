@@ -225,7 +225,6 @@ private struct AutoZoomPills: View {
     let onSelect: (Bool?) -> Void
 
     private let options: [(title: String, value: Bool?)] = [
-        ("Default", nil),
         ("On", true),
         ("Off", false)
     ]
@@ -275,19 +274,18 @@ private struct ClipSection: View {
         if clip.tracks.contains(.screen) {
             InspectorRow(label: "Auto-zoom") {
                 Picker("Auto-zoom", selection: Binding(
-                    get: { clip.autoZoomOverride },
-                    set: { editor.setAutoZoom($0, for: clip.id) }
+                    get: { editor.autoZoomIsOn(clip) },
+                    set: { editor.setAutoZoom(on: $0, for: [clip.id]) }
                 )) {
-                    Text("Default").tag(Bool?.none)
-                    Text("On").tag(Bool?.some(true))
-                    Text("Off").tag(Bool?.some(false))
+                    Text("On").tag(true)
+                    Text("Off").tag(false)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .controlSize(.small)
-                .frame(maxWidth: 165)
+                .frame(maxWidth: 110)
             }
-            .help("Turn auto-zoom on or off for this clip")
+            .help("Zoom in on clicks in this clip")
         }
 
         VStack(alignment: .leading, spacing: 6) {
@@ -329,9 +327,9 @@ private struct ClipSection: View {
 
         let screenClips = clips.filter { $0.tracks.contains(.screen) }
         if !screenClips.isEmpty {
-            let uniqueAutoZoom = Set(screenClips.map(\.autoZoomOverride))
+            let uniqueAutoZoom = Set(screenClips.map { editor.autoZoomIsOn($0) })
             let isMixed = uniqueAutoZoom.count > 1
-            let commonAutoZoom: Bool? = isMixed ? nil : (uniqueAutoZoom.first ?? nil)
+            let commonAutoZoom: Bool? = isMixed ? nil : uniqueAutoZoom.first
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -345,11 +343,11 @@ private struct ClipSection: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                AutoZoomPills(activeValue: commonAutoZoom, isMixed: isMixed, theme: theme) { override in
-                    editor.setAutoZoom(override, for: Set(screenClips.map(\.id)))
+                AutoZoomPills(activeValue: commonAutoZoom, isMixed: isMixed, theme: theme) { value in
+                    editor.setAutoZoom(on: value ?? true, for: Set(screenClips.map(\.id)))
                 }
             }
-            .help("Turn auto-zoom on or off for selected clips")
+            .help("Zoom in on clicks in the selected clips")
         }
 
         VStack(alignment: .leading, spacing: 6) {
@@ -748,7 +746,8 @@ private struct LookSection: View {
                     }
                     .help("Automatically zoom and pan screen recordings around clicks")
 
-                    if style.autoZoomEnabled {
+                    if style.autoZoomEnabled
+                        || editor.state.project?.clips.contains(where: { $0.autoZoomOverride == true }) == true {
                         InspectorRow(label: "Zoom") {
                             Picker("Zoom", selection: editor.styleBinding(\.autoZoomStrength)) {
                                 ForEach(AutoZoomStrength.allCases) { strength in
