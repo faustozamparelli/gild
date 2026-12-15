@@ -244,7 +244,13 @@ struct EditorSelfTest {
         testStyle.captionsEnabled = true
         testStyle.defaultSpeed = 1.2
         let restoreStyle = useStyle(testStyle)
-        defer { restoreStyle(); log.write(); NSApp.terminate(nil) }
+        // 4K regardless of the user's export setting (put back on exit).
+        let saved4K = UserDefaults.standard.object(forKey: "gild.exports4K")
+        editor.exports4K = true
+        defer {
+            if let saved4K { UserDefaults.standard.set(saved4K, forKey: "gild.exports4K") } else { UserDefaults.standard.removeObject(forKey: "gild.exports4K") }
+            restoreStyle(); log.write(); NSApp.terminate(nil)
+        }
         try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         guard await recordTwoClips(seconds: 3, log: log) else { return }
         await checkUndoAndDiscard(log: log)
@@ -269,6 +275,21 @@ struct EditorSelfTest {
         editor.setSpeed(1.5, for: clips[2].id)
         // Clip 3 is muted on its own: its stretch of the export must be silent.
         editor.setMuted(microphone: true, systemAudio: true, for: [clips[2].id])
+        // A text over all of clip 3 (shows in frame-3.png), and one in the
+        // part of clip 2 that was cut (must not show anywhere).
+        editor.edit { all in
+            if let i = all.firstIndex(where: { $0.id == clips[2].id }) {
+                var text = ClipText(text: "Text test", start: all[i].trimIn, end: all[i].playEnd)
+                text.look = .box
+                text.y = 0.3
+                all[i].texts.append(text)
+            }
+            if let i = all.firstIndex(where: { $0.id == clips[1].id }) {
+                all[i].texts.append(ClipText(text: "Cut away", start: all[i].trimIn + 0.35, end: all[i].trimIn + 0.75))
+            }
+        }
+        let shownTexts = editor.placedTexts.map(\.text.text)
+        log.note("\(shownTexts == ["Text test"] ? "OK" : "FAIL"): texts shown \(shownTexts) (a text inside a cut is hidden)")
         let edited = state.project!.editedClips
         for (i, clip) in edited.enumerated() {
             log.note("edited clip \(i + 1): \(clip.fileName) kept \(clip.keptRanges.map { String(format: "%.3f-%.3f", $0.start, $0.end) }) speed \(clip.speed) layout \(clip.layoutOverride?.rawValue ?? "default") -> \(String(format: "%.3f", clip.editedDuration)) s")
@@ -551,8 +572,8 @@ struct EditorSelfTest {
             editor.clearSelection()
             let preLen = state.project!.editedClips[0].editedDuration
             editor.player.seek(to: preLen * 0.4)
-            check(editor.handleKey(code: 12, key: "q", modifiers: []), "shortcut Q trims start without selection")
-            check(state.project!.editedClips[0].editedDuration < preLen - 0.1, "clip 1 shortened by Q trim")
+            check(editor.handleKey(code: 33, key: "[", modifiers: []), "shortcut [ trims start without selection")
+            check(state.project!.editedClips[0].editedDuration < preLen - 0.1, "clip 1 shortened by [ trim")
             editor.undo()
 
             // Test single-key toggles T (transcript) and C (captions)

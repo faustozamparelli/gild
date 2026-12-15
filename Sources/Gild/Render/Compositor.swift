@@ -21,11 +21,23 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol, @
     let captions: [CaptionCue]
     let autoZoom: AutoZoomTrack?
     let showWatermark: Bool
+    /// Texts of this clip with their times in the edited video (seconds).
+    let texts: [PlacedText]
+
+    struct PlacedText {
+        var text: ClipText
+        var start: Double
+        var end: Double
+        var fadesIn = true
+        var fadesOut = true
+    }
 
     init(timeRange: CMTimeRange, layout: ClipLayout, screenTrackID: CMPersistentTrackID?,
          cameraTrackID: CMPersistentTrackID?, style: VideoStyle, captions: [CaptionCue] = [],
-         autoZoom: AutoZoomTrack? = nil, showWatermark: Bool = true, decodeAllTracks: Bool = false) {
+         autoZoom: AutoZoomTrack? = nil, showWatermark: Bool = true, texts: [PlacedText] = [],
+         decodeAllTracks: Bool = false) {
         self.timeRange = timeRange
+        self.texts = texts
         self.layout = layout
         self.style = style
         self.captions = captions
@@ -84,6 +96,7 @@ final class Compositor: NSObject, AVVideoCompositing {
     private var backdrops: [BackdropKey: CIImage] = [:]
     private var overlayShadows: [OverlayShadowKey: CIImage] = [:]
     private var captionImages: [CaptionCacheKey: CIImage] = [:]
+    private var textImages: [TextCacheKey: CIImage] = [:]
 
     private static let watermarkSource: CIImage? = {
         let candidates: [URL?] = [
@@ -119,6 +132,13 @@ final class Compositor: NSObject, AVVideoCompositing {
         var canvas: CGSize
     }
 
+    private struct TextCacheKey: Hashable {
+        var text: String
+        var size: Double
+        var look: ClipText.Look
+        var canvas: CGSize
+    }
+
     private struct CaptionCacheKey: Hashable {
         var cue: CaptionCue
         var activeWordIndex: Int?
@@ -146,6 +166,7 @@ final class Compositor: NSObject, AVVideoCompositing {
             backdrops.removeAll()
             overlayShadows.removeAll()
             captionImages.removeAll()
+            textImages.removeAll()
         }
     }
 
@@ -203,10 +224,11 @@ final class Compositor: NSObject, AVVideoCompositing {
                 }
             }
             guard sourceRect.width > 0 && sourceRect.height > 0 else { return background }
-            let placed = source.clampedToExtent().samplingLinear()
-                .transformed(by: CGAffineTransform(translationX: -sourceRect.minX, y: -sourceRect.minY)
-                    .concatenating(CGAffineTransform(scaleX: rect.width / sourceRect.width, y: rect.height / sourceRect.height))
-                    .concatenating(CGAffineTransform(translationX: rect.minX, y: rect.minY)))
+            let sx = rect.width / sourceRect.width
+            let sy = rect.height / sourceRect.height
+            let placed = Self.resampled(source, region: sourceRect, scaleX: sx, scaleY: sy)
+                .transformed(by: CGAffineTransform(translationX: rect.minX - sourceRect.minX * sx,
+                                                   y: rect.minY - sourceRect.minY * sy))
                 .cropped(to: rect)
             return Self.masked(placed, over: background, rect: rect, radius: geometry.screenRadius)
         }
@@ -229,6 +251,27 @@ final class Compositor: NSObject, AVVideoCompositing {
                 image = overlayShadow(for: rect, radius: geometry.screenRadius, canvas: canvas).composited(over: image)
             }
             image = drawScreen(over: image)
+        }
+
+        let now = request.compositionTime.seconds
+        for placed in instruction.texts where now >= placed.start && now < placed.end {
+            // A short fade in and out instead of popping on and off.
+            let fade = 0.2
+            let opacity = min(1, placed.fadesIn ? (now - placed.start) / fade : 1,
+                              placed.fadesOut ? (placed.end - now) / fade : 1)
+            guard opacity > 0.01, let drawn = textImage(for: placed.text, canvas: canvas) else { continue }
+            let w = drawn.extent.width, h = drawn.extent.height
+            // Centered on (x, y), kept inside the frame.
+            let originX = min(max(0, placed.text.x * canvas.width - w / 2), max(0, canvas.width - w))
+            let originY = min(max(0, (1 - placed.text.y) * canvas.height - h / 2), max(0, canvas.height - h))
+            var positioned = drawn.transformed(by: CGAffineTransform(translationX: originX.rounded(), y: originY.rounded()))
+            if opacity < 1 {
+                // The filter works on unpremultiplied color: scaling alpha alone fades evenly.
+                positioned = positioned.applyingFilter("CIColorMatrix", parameters: [
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity),
+                ])
+            }
+            image = positioned.composited(over: image)
         }
 
         if instruction.showWatermark,
@@ -258,10 +301,37 @@ final class Compositor: NSObject, AVVideoCompositing {
             return CIImage(color: .black).cropped(to: rect)
         }
         let scale = max(rect.width / extent.width, rect.height / extent.height)
-        let transform = CGAffineTransform(translationX: -extent.midX, y: -extent.midY)
-            .concatenating(CGAffineTransform(scaleX: mirrored ? -scale : scale, y: scale))
-            .concatenating(CGAffineTransform(translationX: rect.midX, y: rect.midY))
-        return source.clampedToExtent().samplingLinear().transformed(by: transform).cropped(to: rect)
+        var placed = resampled(source, region: extent, scaleX: scale, scaleY: scale)
+            .transformed(by: CGAffineTransform(translationX: rect.midX - extent.midX * scale,
+                                               y: rect.midY - extent.midY * scale))
+        if mirrored {
+            placed = placed.transformed(by: CGAffineTransform(translationX: -rect.midX, y: 0)
+                .concatenating(CGAffineTransform(scaleX: -1, y: 1))
+                .concatenating(CGAffineTransform(translationX: rect.midX, y: 0)))
+        }
+        return placed.cropped(to: rect)
+    }
+
+    /// `region` of `image` scaled by (`sx`, `sy`) around the origin. Any
+    /// shrinking goes through a Lanczos filter, which blends every
+    /// source pixel that lands in an output pixel; plain bilinear sampling
+    /// skips most of them, so small text and fine detail turn jagged and
+    /// shimmer as they move (a 3456-pixel Retina capture in a 1080p frame).
+    static func resampled(_ image: CIImage, region: CGRect, scaleX sx: CGFloat, scaleY sy: CGFloat) -> CIImage {
+        let clamped = image.clampedToExtent()
+        // Switching filters at exactly 1x (where both look the same) keeps an
+        // auto-zoom that passes through it free of a sharpness jump.
+        guard min(sx, sy) < 0.999 else {
+            return clamped.samplingLinear().transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        }
+        // The filter needs a finite input; a few output pixels of margin
+        // keep its kernel from seeing a hard edge.
+        let margin = ceil(4 / min(sx, sy))
+        return clamped.cropped(to: region.insetBy(dx: -margin, dy: -margin))
+            .applyingFilter("CILanczosScaleTransform", parameters: [
+                kCIInputScaleKey: sy,
+                kCIInputAspectRatioKey: sx / sy,
+            ])
     }
 
     /// `image` drawn over `background` inside a rounded rectangle (a circle
@@ -742,6 +812,67 @@ final class Compositor: NSObject, AVVideoCompositing {
         if captionImages.count > 48 { captionImages.removeAll(keepingCapacity: true) }
         captionImages[key] = ciImage
         return ciImage
+    }
+
+    // MARK: Text
+
+    /// `text` drawn at the origin (transparent around it), from a cache.
+    private func textImage(for text: ClipText, canvas: CGSize) -> CIImage? {
+        let content = text.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return nil }
+        let key = TextCacheKey(text: content, size: text.size, look: text.look, canvas: canvas)
+        if let cached = textImages[key] { return cached }
+
+        let k = canvas.height / 1080
+        let space = Self.outputColorSpace
+        let font = Self.makeCaptionFont(size: text.size * k)
+        var alignment = CTTextAlignment.center
+        let paragraph: CTParagraphStyle = withUnsafePointer(to: &alignment) {
+            var setting = CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: $0)
+            return CTParagraphStyleCreate(&setting, 1)
+        }
+        let textColor = text.look == .light
+            ? CGColor(colorSpace: space, components: [0.08, 0.08, 0.09, 1])!
+            : CGColor(colorSpace: space, components: [1, 1, 1, 1])!
+        let attributed = NSAttributedString(string: content, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): textColor,
+            NSAttributedString.Key(kCTParagraphStyleAttributeName as String): paragraph,
+        ])
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
+        let measured = CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter, CFRange(location: 0, length: attributed.length), nil,
+            CGSize(width: canvas.width * 0.9, height: canvas.height), nil)
+        let textWidth = ceil(measured.width) + 4
+        let textHeight = ceil(measured.height) + 2
+        // Room for the box (or the shadow's blur) around the letters.
+        let padX = (text.look == .shadow ? 24 : 0.45 * text.size) * k
+        let padY = (text.look == .shadow ? 24 : 0.25 * text.size) * k
+        let width = Int(ceil(textWidth + padX * 2)), height = Int(ceil(textHeight + padY * 2))
+        guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.setShouldSmoothFonts(true)
+        switch text.look {
+        case .shadow:
+            ctx.setShadow(offset: CGSize(width: 0, height: -3 * k), blur: 14 * k,
+                          color: CGColor(colorSpace: space, components: [0, 0, 0, 0.75])!)
+        case .box, .light:
+            let radius = min(0.3 * text.size * k, CGFloat(height) / 2)
+            ctx.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: width, height: height),
+                               cornerWidth: radius, cornerHeight: radius, transform: nil))
+            ctx.setFillColor(text.look == .light
+                ? CGColor(colorSpace: space, components: [1, 1, 1, 0.94])!
+                : CGColor(colorSpace: space, components: [0, 0, 0, 0.74])!)
+            ctx.fillPath()
+        }
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: attributed.length),
+                                             CGPath(rect: CGRect(x: padX, y: padY, width: textWidth, height: textHeight), transform: nil), nil)
+        CTFrameDraw(frame, ctx)
+        guard let cgImage = ctx.makeImage() else { return nil }
+        let image = CIImage(cgImage: cgImage, options: [.colorSpace: space])
+        if textImages.count > 32 { textImages.removeAll(keepingCapacity: true) }
+        textImages[key] = image
+        return image
     }
 
     // MARK: Watermark

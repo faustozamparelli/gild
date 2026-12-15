@@ -39,6 +39,12 @@ struct GildApp: App {
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled((editor.state.phase != .idle && editor.state.phase != .paused) || editor.exportProgress != nil)
 
+                Button("Add Text") {
+                    editor.addText()
+                }
+                .keyboardShortcut("t", modifiers: .command)
+                .disabled(!editor.canEdit || editor.state.project?.editedClips.isEmpty != false)
+
                 Button("Projects…") {
                     editor.showsProjects = true
                 }

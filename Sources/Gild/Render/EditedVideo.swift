@@ -358,6 +358,12 @@ struct EditedVideo {
                                     captions: activeCaptions,
                                     autoZoom: zoom,
                                     showWatermark: showWatermark,
+                                    texts: part.clip.textPieces().map {
+                                        FrameInstruction.PlacedText(text: $0.text,
+                                                                    start: part.timeRange.start.seconds + $0.start,
+                                                                    end: part.timeRange.start.seconds + $0.end,
+                                                                    fadesIn: $0.fadesIn, fadesOut: $0.fadesOut)
+                                    },
                                     decodeAllTracks: decodeAllTracks)
         }
         return video

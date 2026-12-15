@@ -244,8 +244,16 @@ private struct ClipTile: View {
             // Top-right badge pills for layout, auto-zoom, and speed overrides
             let audioMuted = (clip.microphoneMuted && clip.tracks.contains(.microphone))
                 || (clip.systemAudioMuted && clip.tracks.contains(.systemAudio))
-            if clip.speed != 1 || clip.layoutOverride != nil || autoZoomOverride != nil || audioMuted {
+            let hasText = !clip.textPieces().isEmpty
+            if clip.speed != 1 || clip.layoutOverride != nil || autoZoomOverride != nil || audioMuted || hasText {
                 HStack(spacing: 3) {
+                    if hasText {
+                        Image(systemName: "textformat")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
                     if audioMuted {
                         Image(systemName: "speaker.slash.fill")
                             .font(.system(size: 9, weight: .semibold))

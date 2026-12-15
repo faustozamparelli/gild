@@ -137,6 +137,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
             config.width = size.width
             config.height = size.height
             config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+            // Every pixel of a Retina display, never the point-sized version.
+            config.captureResolution = .best
         } else {
             // Face mode needs the stream only for audio: keep video tiny and rare.
             config.width = 64
@@ -173,10 +175,15 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, AVCapture
         self.stream = stream
     }
 
-    /// Longest side at most 1920 px, native aspect ratio, even dimensions.
+    /// The display's own pixels (Retina included), longest side at most
+    /// 3840 px (a 5K display is scaled to 4K), native aspect ratio, even
+    /// dimensions. Full resolution keeps text sharp in a 4K export and when
+    /// auto-zoom enlarges part of the screen.
+    static let maximumScreenSide: CGFloat = 3840
+
     static func screenSize(points: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
         let pixels = CGSize(width: points.width * scale, height: points.height * scale)
-        let factor = min(1, 1920 / max(pixels.width, pixels.height, 1))
+        let factor = min(1, maximumScreenSide / max(pixels.width, pixels.height, 1))
         func even(_ value: CGFloat) -> Int { max(2, Int((value * factor / 2).rounded()) * 2) }
         return (even(pixels.width), even(pixels.height))
     }
